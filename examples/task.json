@@ -1,0 +1,11 @@
+{
+  "task": "Review the notes and save a one-line summary.",
+  "workspace_files": {"notes.txt": "Agreed to test the sandbox on Ubuntu.\n"},
+  "script": [
+    {"text": "I’ll read the notes, then save the summary."},
+    {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+    {"tool_call": {"name": "write_file", "args": {"path": "summary.md", "content": "The team will test the sandbox on Ubuntu.\n"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "cat summary.md"}}},
+    {"text": "Summary saved."}
+  ]
+}

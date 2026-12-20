@@ -1,0 +1,133 @@
+"""Parse the task and policy before any agent work is dispatched."""
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+from .paths import MAX_FILE_BYTES, workspace_parts
+
+TOOL_ARGS = {
+    "read_file": frozenset({"path"}),
+    "write_file": frozenset({"path", "content"}),
+    "shell": frozenset({"command"}),
+}
+
+
+class UniqueKeysLoader(yaml.SafeLoader):
+    """Reject policy mappings whose meaning depends on duplicate keys."""
+
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(node.value) != len(mapping):
+            raise ValueError("policy mappings must have unique keys")
+        return mapping
+
+
+@dataclass(frozen=True)
+class Policy:
+    allowed: frozenset[str]
+    require_approval: frozenset[str]
+    allowed_commands: frozenset[str]
+    max_tool_calls: int
+    max_seconds: float
+
+
+@dataclass(frozen=True)
+class Task:
+    prompt: str
+    files: dict[str, str]
+    script: list[dict]
+
+
+def read_bounded(path: Path, limit: int) -> str:
+    with path.open("rb") as file:
+        content = file.read(limit + 1)
+    if len(content) > limit:
+        raise ValueError(f"{path.name} exceeds the {limit}-byte input limit")
+    return content.decode("utf-8")
+
+
+def mapping(value, field):
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} must be an object")
+    return value
+
+
+def names(value, field):
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise ValueError(f"{field} must be a list of strings")
+    return frozenset(value)
+
+
+def load_policy(path: Path) -> Policy:
+    value = yaml.load(read_bounded(path, 64 * 1024), Loader=UniqueKeysLoader)
+    policy = mapping(value, "policy")
+    tools = mapping(policy.get("tools"), "tools")
+    budget = mapping(policy.get("budget"), "budget")
+    allowed = names(tools.get("allowed"), "tools.allowed")
+    approval = names(tools.get("require_approval", []), "tools.require_approval")
+    if (allowed | approval) - TOOL_ARGS.keys():
+        raise ValueError("policy lists an unknown tool")
+    shell = mapping(tools.get("shell", {}), "tools.shell")
+    commands = names(shell.get("allowed_commands", []), "tools.shell.allowed_commands")
+    if any(not name or not name.isascii() or not name[0].isalnum()
+           or any(not (char.isalnum() or char in "-_.+") for char in name)
+           for name in commands):
+        raise ValueError("shell allowlist entries must be executable names")
+
+    calls = budget.get("max_tool_calls")
+    if type(calls) is not int or calls < 0:
+        raise ValueError("budget.max_tool_calls must be a nonnegative integer")
+    seconds = budget.get("max_seconds")
+    if type(seconds) not in {int, float} or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("budget.max_seconds must be a finite nonnegative number")
+    return Policy(allowed, approval, commands, calls, float(seconds))
+
+
+def unique_json_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("task objects must have unique keys")
+    return result
+
+
+def reject_json_constant(value):
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def load_task(path: Path) -> Task:
+    value = json.loads(
+        read_bounded(path, 1024 * 1024),
+        object_pairs_hook=unique_json_object,
+        parse_constant=reject_json_constant,
+    )
+    task = mapping(value, "task file")
+    if not isinstance(task.get("task"), str):
+        raise ValueError("task must be text")
+
+    files = mapping(task.get("workspace_files", {}), "workspace_files")
+    normalized = {}
+    for path, content in files.items():
+        path = "/".join(workspace_parts(path))
+        path.encode("utf-8")
+        if path in normalized:
+            raise ValueError("workspace_files contains duplicate relative paths")
+        if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_FILE_BYTES:
+            raise ValueError(f"workspace file must be text of at most {MAX_FILE_BYTES} bytes")
+        normalized[path] = content
+
+    script = task.get("script")
+    if not isinstance(script, list):
+        raise ValueError("script must be an array")
+    for index, turn in enumerate(script, start=1):
+        if not isinstance(turn, dict) or len(turn) != 1:
+            raise ValueError(f"script turn {index} must contain exactly one text or tool_call")
+        if isinstance(turn.get("text"), str):
+            continue
+        call = turn.get("tool_call")
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+            raise ValueError(f"script turn {index} has no valid text or tool name")
+    return Task(task["task"], normalized, script)

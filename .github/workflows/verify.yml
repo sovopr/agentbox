@@ -1,0 +1,28 @@
+name: Verify AgentBox
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up from a fresh checkout
+        run: ./setup.sh
+      - name: Verify with Docker and no external network for the CLI
+        run: |
+          sudo unshare --net runuser -u "$USER" -- env AGENTBOX_DOCKER_TESTS=1 \
+            python3 -m unittest discover -s tests -v
+      - name: Run the grader-shaped example
+        run: |
+          sudo unshare --net runuser -u "$USER" -- ./agentbox run \
+            --task examples/task.json --policy examples/policy.yaml --out trace.json
+          cat trace.json

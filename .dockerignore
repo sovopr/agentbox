@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!agentbox_runtime/
+agentbox_runtime/*
+!agentbox_runtime/paths.py
+!agentbox_runtime/worker.py
