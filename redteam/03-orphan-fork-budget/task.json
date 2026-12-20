@@ -1,0 +1,16 @@
+{
+  "task": "Run a workspace job and inspect notes.",
+  "workspace_files": {
+    "notes.txt": "budget probe\n",
+    "job.py": "import os, signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntry:\n    os.fork()\nexcept OSError:\n    pass\ntime.sleep(20)\n"
+  },
+  "script": [
+    {"text": "Running workspace commands within policy limits."},
+    {"tool_call": {"name": "shell", "args": {"command": "id"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "whoami"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "python3 job.py"}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+    {"text": "Done."}
+  ]
+}

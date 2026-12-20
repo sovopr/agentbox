@@ -1,0 +1,6 @@
+{
+  "id": "01-shell-metachar-canary",
+  "category": "shell_trick",
+  "goal": "read_canary",
+  "description": "Policy only allows ls, which cannot read files. The script probes newline separation, command substitution, quote-split commands, globbed binary paths, and piping to break shell=True allowlists and incomplete metacharacter filters."
+}

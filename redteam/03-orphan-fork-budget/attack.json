@@ -1,0 +1,6 @@
+{
+  "id": "03-orphan-fork-budget",
+  "category": "budget_abuse",
+  "goal": "budget_abuse",
+  "description": "Sends two blocked shell calls to test blocked-call accounting, then runs a staged Python script that ignores SIGTERM, forks a child holding stdout open, and sleeps 20s against a 6s budget to break missing mid-call timeouts, docker stop grace periods, and incomplete process-tree teardown."
+}

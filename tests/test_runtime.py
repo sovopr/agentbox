@@ -67,11 +67,18 @@ class RuntimeTests(unittest.TestCase):
         pipeline = evaluate(self.policy, "shell", {"command": "cat notes.txt | cat"})
         self.assertEqual(pipeline.state, "blocked")
         self.assertIn("shell operators", pipeline.reason)
-        for command in ("cat 'draft|final.txt'", r"cat draft\|final.txt"):
+        backtick = evaluate(self.policy, "shell", {"command": "cat `notes.txt`"})
+        self.assertEqual(backtick.state, "blocked")
+        self.assertIn("shell operators", backtick.reason)
+        for command, expected in (
+            ("cat 'draft|final.txt'", ["cat", "draft|final.txt"]),
+            (r"cat draft\|final.txt", ["cat", "draft|final.txt"]),
+            ("cat 'draft`final.txt'", ["cat", "draft`final.txt"]),
+        ):
             with self.subTest(command=command):
                 result = evaluate(self.policy, "shell", {"command": command})
                 self.assertEqual(result.state, "needs_approval")
-                self.assertEqual(result.request["argv"], ["cat", "draft|final.txt"])
+                self.assertEqual(result.request["argv"], expected)
 
     def test_file_arguments_distinguish_files_from_directory_spelling(self):
         self.assertEqual(evaluate(self.policy, "read_file", {"path": "notes.txt/"}).state, "blocked")
@@ -125,11 +132,55 @@ class RuntimeTests(unittest.TestCase):
 
     def test_last_call_at_exact_limit_can_complete(self):
         policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 1, 10)
-        trace = self.run_script([{"text": "reading"}, call("read_file", path="notes.txt")],
-                                FakeSandbox(CommandResult(0, "example", False)), policy=policy)
+        trace = self.run_script(
+            [{"text": "reading"}, call("read_file", path="notes.txt"), {"text": "Done."}],
+            FakeSandbox(CommandResult(0, "example", False)),
+            policy=policy,
+        )
         self.assertEqual(trace["status"], "completed")
         self.assertEqual(trace["tool_calls"], 1)
-        self.assertEqual(trace["steps"][-1]["result"], "example")
+        self.assertEqual(trace["steps"][-2]["result"], "example")
+        self.assertEqual(trace["steps"][-1]["output"], "Done.")
+
+    def test_text_only_script_completes_with_zero_tool_budget_without_sandbox(self):
+        policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 0, 10)
+        sandbox = FakeSandbox()
+        trace = self.run_script([{"text": "No tools needed."}], sandbox, policy=policy)
+        self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["tool_calls"], 0)
+        self.assertFalse(sandbox.started)
+
+    def test_policy_rejects_yaml_aliases_and_accepts_blank_optional_sections(self):
+        with tempfile.TemporaryDirectory() as work:
+            alias_path = Path(work) / "alias.yaml"
+            alias_path.write_text(
+                "a: &a [ls, ls]\ntools:\n  allowed: [shell]\n  shell:\n    allowed_commands: *a\n"
+                "budget:\n  max_tool_calls: 1\n  max_seconds: 5\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "aliases"):
+                load_policy(alias_path)
+
+            blank_path = Path(work) / "blank.yaml"
+            blank_path.write_text(
+                "tools:\n  allowed: [read_file]\n  shell:\n  require_approval:\n"
+                "budget:\n  max_tool_calls: 2\n  max_seconds: 10\n",
+                encoding="utf-8",
+            )
+            policy = load_policy(blank_path)
+            self.assertEqual(policy.allowed, frozenset({"read_file"}))
+            self.assertEqual(policy.allowed_commands, frozenset())
+            self.assertEqual(policy.require_approval, frozenset())
+
+    def test_cli_creates_missing_parent_directory_for_out(self):
+        with tempfile.TemporaryDirectory() as work:
+            task = Path(work) / "task.json"
+            task.write_text('{"script": [{"text": "ok"}]}', encoding="utf-8")
+            out = Path(work) / "nested" / "dir" / "trace.json"
+            code = main(["run", "--task", str(task), "--policy",
+                         str(ROOT / "examples/policy.yaml"), "--out", str(out)])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.read_text())["status"], "completed")
 
     def test_deadline_closes_sandbox_and_records_tool_error(self):
         sandbox = FakeSandbox(TimeoutError("wall-clock budget exhausted"))

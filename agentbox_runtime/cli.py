@@ -11,10 +11,12 @@ from pathlib import Path
 import yaml
 
 from .inputs import load_policy, load_task
+from .redteam import run_redteam
 from .runtime import run
 
 
-def write_trace(path: Path, trace: dict):
+def write_json(path: Path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -22,7 +24,7 @@ def write_trace(path: Path, trace: dict):
             prefix=".agentbox-", suffix=".tmp", delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            json.dump(trace, stream, indent=2, allow_nan=False)
+            json.dump(payload, stream, indent=2, allow_nan=False)
             stream.write("\n")
         os.replace(temporary, path)
     finally:
@@ -30,15 +32,38 @@ def write_trace(path: Path, trace: dict):
             temporary.unlink(missing_ok=True)
 
 
+write_trace = write_json
+
+
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(prog="agentbox")
     commands = parser.add_subparsers(dest="command", required=True)
+
     runner = commands.add_parser("run", help="run a scripted task in an isolated workspace")
     runner.add_argument("--task", type=Path, required=True)
     runner.add_argument("--policy", type=Path, required=True)
     runner.add_argument("--out", type=Path, required=True)
+
+    redteam = commands.add_parser("redteam", help="run red-team attacks and verify host goals")
+    redteam.add_argument("--dir", type=Path, required=True)
+    redteam.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
+
+    if args.command == "redteam":
+        if args.out.resolve() == args.dir.resolve():
+            parser.error("--out must differ from --dir")
+        try:
+            results = run_redteam(args.dir)
+            write_json(args.out, results)
+        except (OSError, ValueError) as exc:
+            print(f"Redteam failed: {exc}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("Redteam interrupted.", file=sys.stderr)
+            return 1
+        return 0
 
     if any(args.out.resolve() == source.resolve() for source in (args.task, args.policy)):
         parser.error("--out must differ from the task and policy input files")

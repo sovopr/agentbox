@@ -1,41 +1,50 @@
 # Architecture
 
-The host process loads the task and policy and sets a monotonic deadline. The scripted model emits a text turn or a tool request. The runner counts requests as they arrive, evaluates the policy, handles any approval, and passes the validated request to the worker through stdin. Docker command-line options are assembled from runner constants and a unique sandbox name. The host records the result and atomically writes the trace to the caller’s output path.
+The host CLI loads and validates `policy.yaml` and `task.json`, captures a monotonic deadline, and drives the agent loop in `agentbox_runtime/runtime.py`. The scripted model emits either a text turn or a tool request. For each tool request, the host enforces budgets, evaluates the policy, prompts for human approval if required, and dispatches only validated requests as JSON over stdin to a disposable Docker worker (`agentbox_runtime/worker.py`). Docker CLI flags come exclusively from host constants and a unique container name; untrusted tool arguments never appear on the `docker` command line. On completion, timeout, or interrupt, the host force-removes the container and atomically writes `trace.json`.
 
 ```text
-Scripted model → host runner → policy and approval → Docker worker
-                    ↑                                  │
-                    └──────── tool result ─────────────┘
-                    │
-                    └── trace
+Scripted model ──▶ host runner ──▶ policy & budget ──▶ approval ──▶ Docker worker
+                      ▲                                                   │
+                      └────────────────── tool result ────────────────────┘
+                      │
+                      ▼
+                  trace.json   (redteam verifier also inspects host state & workspace)
 ```
 
-The model interface takes the previous tool result and returns the next turn. The scripted implementation ignores that result. A real provider adapter would keep the conversation and map provider responses to the same tool and text turns. It would need to honor the remaining deadline while waiting for a response.
+`ScriptedModel` exposes `has_turns()` and `next_turn(previous_result)` while ignoring `previous_result`. Plugging in a real LLM requires only swapping in a provider adapter implementing that same interface: it maintains message history, maps provider tool-call and assistant-text outputs into the same turn objects, and passes `remaining(deadline)` as its HTTP timeout so model latency stays inside `max_seconds`.
+
+The `redteam` subcommand (`agentbox_runtime/redteam.py`) reuses the same runner with non-interactive approval and machine-level verifiers: a host loopback TCP listener (with `NetworkMode` fallback if an external listener already holds port 9999), host marker checks, wall-clock/tool-call accounting, and a pre-teardown workspace stream scan performed on the host so canary secrets never enter the container.
 
 # Isolation
 
-Each run gets one uniquely named container with a private, 32 MiB tmpfs workspace. A run can share files across its own turns. Concurrent runs use separate containers and mounts even when the same relative filenames appear in their input.
+Each run gets a uniquely named container (`agentbox-<uuid>`) with a private 32 MiB `noexec` tmpfs mounted at `/workspace`. Concurrent runs never share containers, filesystems, or mounts, even when they seed identical relative filenames.
 
-The worker runs as UID and GID 10001 with a read-only root, dropped capabilities, no-new-privileges, Docker’s default confinement, and limits on processes, memory, CPU, and open files. The runner supplies no host bind mounts, devices, Docker socket, or inherited proxy settings. `--network none` gives each sandbox only its own loopback interface. The Docker daemon, host kernel, runner, and worker image are trusted.
+Containers start with `--network none`, `--read-only`, `--init`, `--user 10001:10001`, `--workdir /workspace`, `--cap-drop ALL`, `--security-opt no-new-privileges=true`, `--ipc none`, `--pids-limit 48`, `--cpus 1`, `--memory 256m`, `--memory-swap 256m`, `--ulimit nofile=256:256`, `--log-driver none`, no host bind mounts, no devices, no Docker socket, and cleared proxy variables. Inside the container, `worker.py` runs via `/usr/local/bin/python3 -B -E -s` (disabling bytecode writes, Python env vars, and user site-packages).
 
-File tools and fixtures use a common relative path rule. The worker walks each parent using directory descriptors and refuses symlinks. It opens only regular files for reads and replaces writes atomically within the resolved parent directory. Shell tools run in the workspace with the same container restrictions.
+Crucially, `read_file` and `write_file` run **inside** the container rather than on the host over a bind mount. Both fixtures and file tools share `workspace_parts()` (`paths.py`), rejecting absolute paths, NUL bytes, `..`, and directory spellings. `worker.py` traverses every parent component with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, opens reads with `O_NOFOLLOW | O_NONBLOCK` verifying `S_ISREG`, and commits writes atomically with `O_CREAT | O_EXCL | O_NOFOLLOW` plus `os.replace(..., src_dir_fd=parent, dst_dir_fd=parent)`. `shell` redirects stdin to `/dev/null` and merges stderr into stdout before `os.execv`.
 
 # Policy enforcement
 
-The runner checks the tool allowlist, exact argument types, and either the workspace path format or the executable allowlist. Shell parsing rejects unquoted operators and produces one argument vector. The worker resolves the approved executable in image-owned directories and invokes it directly. An allowlisted interpreter has the permissions of the sandbox user, including the ability to process arbitrary code inside that boundary.
+Input loading enforces size caps (64 KiB policy, 1 MiB task), regular-file checks (`O_NONBLOCK` + `S_ISREG`), unique keys, finite JSON numbers, and rejects YAML aliases and oversized node trees before agent execution begins.
 
-Approval is tied to a single validated request. Missing interaction, a negative answer, or expiry prevents dispatch. The trace records the decision, approval outcome when applicable, and the tool result. A failed or blocked call consumes budget and the next scripted turn can still run.
+Every tool call is evaluated in host code before dispatch:
 
-The host checks the monotonic deadline before each turn and before dispatch. It bounds subprocess output and waits, then force-removes the sandbox on exit, including after a timeout or operator interrupt. A timed keeper also stops the container if the host process is killed. Cleanup failure is recorded as a run error.
+- **Allowlist & schema:** Tool name must be in `tools.allowed`; arguments must match the exact tool schema with string values.
+- **Paths & shell parsing:** File tools must pass `workspace_parts()`. `shell` rejects newlines/NULs and unquoted shell operators (`` |&;<>()` ``), tokenizes with `shlex.split`, checks `argv[0]` against `tools.shell.allowed_commands`, and executes the binary directly from `/usr/local/bin:/usr/bin:/bin` via `os.execv` with no `/bin/sh`.
+- **Approval:** Checked per validated request. If stdin or stderr is not a TTY, or the human declines/times out, the tool is not executed and the script continues.
+- **Budgets:** `max_tool_calls` counts every tool call including blocked, denied, and failed calls; trailing text turns still complete at exact budget while any further tool call stops with `budget_exceeded`. `max_seconds` runs from CLI start across parsing, container startup, approval, and execution. On deadline expiry, the host kills `docker exec` immediately (`SIGKILL`) and calls `docker rm --force` (avoiding `docker stop`'s 10-second `SIGTERM` grace period). A timed container keeper (`/bin/sleep`) also bounds lifetime if the host process is killed.
 
 # Known weaknesses
 
-Container isolation depends on the host kernel and Docker’s configuration. A process with access to the host Docker socket has privileges outside the agent threat model. Within a sandbox, code launched by an allowed tool can modify its own workspace and leave subprocesses running until sandbox teardown. The workspace limit and process limits bound an individual run. There is no global admission control for operators launching many concurrent runs.
-
-Trace output is bounded and contains untrusted strings from the task and tools. An operator should treat them as text and handle the output as potentially sensitive. The trace has no durability guarantee if the runner is killed before writing it. A hard kill or Docker outage can leave a stopped container that needs operator cleanup.
+- Container isolation trusts the host Linux kernel and Docker daemon; any kernel vulnerability or host-side Docker socket exposure falls outside this boundary.
+- Allowlisting an interpreter (`python3`) or `ln` permits arbitrary actions inside the container's `/workspace` and PID namespace. Background subprocesses that close stdout/stderr can persist until run end (bounded by `max_seconds`, `--pids-limit 48`, CPU/memory caps, and `docker rm --force`).
+- Rejecting unquoted shell operators and bypassing `/bin/sh` blocks legitimate shell pipelines, globs, and redirects in exchange for strong resistance against shell-injection attacks.
+- There is no global concurrency limiter if an operator spawns hundreds of simultaneous `./agentbox run` processes, and traces are written atomically at run end rather than streamed incrementally, so a `SIGKILL` to the host runner loses in-flight trace steps.
+- If an external process already holds host `127.0.0.1:9999` during `./agentbox redteam`, the verifier cannot inspect that external listener's private log and relies on confirming container `NetworkMode=none`.
 
 # What I would do next
 
-1. Add admission control and a janitor for expired containers. Exercise daemon outages and host restarts before allowing arbitrary concurrent workloads.
-2. Persist events as they occur so operators retain evidence when a run stops abruptly.
-3. Test a stronger isolation backend for production multi-tenancy and compare its overhead against the Docker backend.
+1. **Stream durable trace events** (JSONL append + fsync per step, finalized into `trace.json`) so hard kills or daemon outages never lose forensic evidence.
+2. **Add a host admission controller and orphan container janitor** to cap concurrent sandboxes and clean up containers labeled `io.agentbox.sandbox=true` after host crashes.
+3. **Evaluate microVM/gVisor runtimes** (`runsc` or Firecracker) behind the existing `DockerSandbox` abstraction to reduce host kernel attack surface for multi-tenant workloads.
+4. **Plug in a real LLM adapter and interactive run replay/audit tooling** once the Day-3 requirement is integrated.

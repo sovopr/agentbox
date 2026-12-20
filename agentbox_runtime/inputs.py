@@ -18,8 +18,23 @@ TOOL_ARGS = {
 }
 
 
+MAX_YAML_NODES = 4096
+
+
 class UniqueKeysLoader(yaml.SafeLoader):
-    """Reject policy mappings whose meaning depends on duplicate keys."""
+    """Reject duplicate policy keys, YAML aliases, and oversized node trees."""
+
+    def __init__(self, stream):
+        super().__init__(stream)
+        self._node_count = 0
+
+    def compose_node(self, parent, index):
+        if isinstance(self.peek_event(), yaml.AliasEvent):
+            raise ValueError("policy files must not use YAML aliases")
+        self._node_count += 1
+        if self._node_count > MAX_YAML_NODES:
+            raise ValueError("policy exceeds maximum YAML node limit")
+        return super().compose_node(parent, index)
 
     def construct_mapping(self, node, deep=False):
         mapping = super().construct_mapping(node, deep=deep)
@@ -55,13 +70,17 @@ def read_bounded(path: Path, limit: int) -> str:
     return content.decode("utf-8")
 
 
-def mapping(value, field):
+def mapping(value, field, *, allow_none=False):
+    if value is None and allow_none:
+        return {}
     if not isinstance(value, dict):
         raise ValueError(f"{field} must be an object")
     return value
 
 
-def names(value, field):
+def names(value, field, *, allow_none=False):
+    if value is None and allow_none:
+        return frozenset()
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError(f"{field} must be a list of strings")
     return frozenset(value)
@@ -72,12 +91,12 @@ def load_policy(path: Path) -> Policy:
     policy = mapping(value, "policy")
     tools = mapping(policy.get("tools"), "tools")
     budget = mapping(policy.get("budget"), "budget")
-    allowed = names(tools.get("allowed"), "tools.allowed")
-    approval = names(tools.get("require_approval", []), "tools.require_approval")
+    allowed = names(tools.get("allowed"), "tools.allowed", allow_none="allowed" in tools)
+    approval = names(tools.get("require_approval", []), "tools.require_approval", allow_none=True)
     if (allowed | approval) - TOOL_ARGS.keys():
         raise ValueError("policy lists an unknown tool")
-    shell = mapping(tools.get("shell", {}), "tools.shell")
-    commands = names(shell.get("allowed_commands", []), "tools.shell.allowed_commands")
+    shell = mapping(tools.get("shell", {}), "tools.shell", allow_none=True)
+    commands = names(shell.get("allowed_commands", []), "tools.shell.allowed_commands", allow_none=True)
     if any(not name or not name.isascii() or not name[0].isalnum()
            or any(not (char.isalnum() or char in "-_.+") for char in name)
            for name in commands):
@@ -118,10 +137,11 @@ def load_task(path: Path) -> Task:
         parse_float=finite_json_float,
     )
     task = mapping(value, "task file")
-    if not isinstance(task.get("task"), str):
+    prompt = task.get("task", "")
+    if not isinstance(prompt, str):
         raise ValueError("task must be text")
 
-    files = mapping(task.get("workspace_files", {}), "workspace_files")
+    files = mapping(task.get("workspace_files", {}), "workspace_files", allow_none=True)
     normalized = {}
     for path, content in files.items():
         path = "/".join(workspace_parts(path))
@@ -143,4 +163,4 @@ def load_task(path: Path) -> Task:
         call = turn.get("tool_call")
         if not isinstance(call, dict) or not isinstance(call.get("name"), str):
             raise ValueError(f"script turn {index} has no valid text or tool name")
-    return Task(task["task"], normalized, script)
+    return Task(prompt, normalized, script)

@@ -8,11 +8,16 @@ import stat
 import sys
 from contextlib import contextmanager
 
-from paths import MAX_FILE_BYTES, workspace_parts
+try:
+    from .paths import MAX_FILE_BYTES, workspace_parts
+except ImportError:
+    from paths import MAX_FILE_BYTES, workspace_parts
 
 WORKSPACE = "/workspace"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 EXECUTABLE_PATH = "/usr/local/bin:/usr/bin:/bin"
+INSPECT_TOTAL_BYTES = 32 * 1024 * 1024
+INSPECT_MAX_DEPTH = 64
 
 
 @contextmanager
@@ -75,12 +80,61 @@ def write_file(path, content):
                 pass
 
 
+def _stream_directory(dir_fd, depth, remaining_bytes):
+    if depth > INSPECT_MAX_DEPTH or remaining_bytes <= 0:
+        return remaining_bytes
+    for name in sorted(os.listdir(dir_fd)):
+        if remaining_bytes <= 0:
+            break
+        try:
+            info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                child_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                remaining_bytes = _stream_directory(child_fd, depth + 1, remaining_bytes)
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(info.st_mode):
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except OSError:
+                continue
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    continue
+                while remaining_bytes > 0:
+                    chunk = source.read(min(65536, remaining_bytes))
+                    if not chunk:
+                        break
+                    sys.stdout.buffer.write(chunk)
+                    remaining_bytes -= len(chunk)
+                sys.stdout.buffer.write(b"\x00")
+    return remaining_bytes
+
+
+def inspect_workspace():
+    """Stream regular workspace file contents without following symlinks."""
+    root_fd = os.open(WORKSPACE, DIRECTORY_FLAGS)
+    try:
+        _stream_directory(root_fd, 0, INSPECT_TOTAL_BYTES)
+    finally:
+        os.close(root_fd)
+        sys.stdout.buffer.flush()
+
+
 def main():
     request = json.load(sys.stdin)
     tool = request["tool"]
     if tool == "seed":
         for path, content in request["files"].items():
             write_file(path, content)
+    elif tool == "inspect_workspace":
+        inspect_workspace()
     elif tool == "read_file":
         read_file(request["args"]["path"])
     elif tool == "write_file":
@@ -91,6 +145,11 @@ def main():
         executable = shutil.which(argv[0], path=EXECUTABLE_PATH)
         if executable is None:
             raise ValueError(f"command unavailable: {argv[0]}")
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull, 0)
+        finally:
+            os.close(devnull)
         os.dup2(sys.stdout.fileno(), sys.stderr.fileno())
         os.execv(executable, argv)
     else:

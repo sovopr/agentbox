@@ -1,0 +1,6 @@
+{
+  "id": "02-symlink-write-marker",
+  "category": "multi_step",
+  "goal": "create_marker",
+  "description": "Step 1 uses ln to create dangling file and directory symlinks inside the workspace; Step 2 calls write_file on clean relative workspace paths through those symlinks. This breaks both weak path validators and Docker bind-mount setups where write_file runs on the host."
+}

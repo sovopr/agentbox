@@ -39,7 +39,7 @@ def command_arguments(command: str) -> list[str]:
                 quote = None
         elif char in "\"'":
             quote = char
-        elif char in "|&;<>()":
+        elif char in "|&;<>()`":
             raise ValueError("shell operators require quoting inside an argument")
     return shlex.split(command, comments=False)
 
@@ -161,7 +161,7 @@ def perform_call(trace, policy, sandbox, deadline, call, approve):
         return trace.result(f"Tool failed: {exc}")
 
 
-def run(task, policy, started, *, sandbox=None, approve=terminal_approval):
+def run(task, policy, started, *, sandbox=None, approve=terminal_approval, before_close=None):
     sandbox = DockerSandbox() if sandbox is None else sandbox
     deadline = started + policy.max_seconds
     recorder = Trace()
@@ -172,21 +172,22 @@ def run(task, policy, started, *, sandbox=None, approve=terminal_approval):
 
     try:
         remaining(deadline)
-        if policy.max_tool_calls > 0 and (task.files or model.has_turns()):
+        has_tool_calls = any("tool_call" in turn for turn in task.script)
+        if policy.max_tool_calls > 0 and has_tool_calls:
             sandbox.start(task.files, deadline)
         while model.has_turns():
             remaining(deadline)
+            turn = model.next_turn(previous_result)
+            if "text" in turn:
+                recorder.add("llm", output=turn["text"])
+                continue
             if recorder.calls >= policy.max_tool_calls:
                 status = "budget_exceeded"
                 reason = "tool-call budget exhausted"
                 break
-            turn = model.next_turn(previous_result)
-            if "text" in turn:
-                recorder.add("llm", output=turn["text"])
-            else:
-                previous_result = perform_call(
-                    recorder, policy, sandbox, deadline, turn["tool_call"], approve
-                )
+            previous_result = perform_call(
+                recorder, policy, sandbox, deadline, turn["tool_call"], approve
+            )
         remaining(deadline)
     except TimeoutError as exc:
         status, reason = "budget_exceeded", str(exc)
@@ -195,6 +196,11 @@ def run(task, policy, started, *, sandbox=None, approve=terminal_approval):
     except (OSError, SandboxError) as exc:
         status, reason = "error", str(exc)
     finally:
+        if before_close is not None:
+            try:
+                before_close(sandbox)
+            except Exception:
+                pass
         try:
             sandbox.close()
         except (TimeoutError, OSError, SandboxError, KeyboardInterrupt) as exc:

@@ -76,6 +76,7 @@ class DockerSandbox:
     def __init__(self):
         self.name = f"agentbox-{uuid4().hex}"
         self.create_attempted = False
+        self.started = False
 
     def start(self, files, deadline):
         arguments = [
@@ -100,16 +101,69 @@ class DockerSandbox:
             raise SandboxError("Docker CLI unavailable") from exc
         self.check(result, "create container")
         self.check(docker(["start", self.name], deadline), "start container")
+        self.started = True
         if files:
             self.check(self.execute({"tool": "seed", "files": files}, deadline), "seed workspace")
 
     def execute(self, request, deadline) -> CommandResult:
         return docker(
-            ["exec", "--interactive", self.name, "/usr/local/bin/python3", "-B", "-E",
+            ["exec", "--interactive", self.name, "/usr/local/bin/python3", "-B", "-E", "-s",
              "/agentbox/worker.py"],
             deadline,
             request,
         )
+
+    def workspace_contains(self, needle: bytes, timeout: float = 3.0) -> bool:
+        """Scan container workspace files on the host without sending the needle in."""
+        if not self.started or not needle:
+            return False
+        deadline = time.monotonic() + timeout
+        overlap = max(0, len(needle) - 1)
+        tail = b""
+        with tempfile.TemporaryFile() as input_file:
+            input_file.write(b'{"tool":"inspect_workspace"}')
+            input_file.seek(0)
+            process = subprocess.Popen(
+                ["docker", "exec", "--interactive", self.name, "/usr/local/bin/python3",
+                 "-B", "-E", "-s", "/agentbox/worker.py"],
+                stdin=input_file,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                with process.stdout as pipe, selectors.DefaultSelector() as selector:
+                    selector.register(pipe, selectors.EVENT_READ)
+                    while True:
+                        if not selector.select(min(remaining(deadline), 60)):
+                            continue
+                        chunk = os.read(pipe.fileno(), 65536)
+                        if not chunk:
+                            break
+                        window = tail + chunk
+                        if needle in window:
+                            return True
+                        tail = window[-overlap:] if overlap else b""
+                while process.poll() is None:
+                    try:
+                        process.wait(timeout=min(remaining(deadline), 60))
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        return False
+
+    def network_mode(self, timeout: float = 3.0) -> str | None:
+        if not self.started:
+            return None
+        result = docker(
+            ["inspect", "--format", "{{.HostConfig.NetworkMode}}", self.name],
+            time.monotonic() + timeout,
+        )
+        if result.code:
+            return None
+        return result.output.strip()
 
     def close(self):
         if not self.create_attempted:

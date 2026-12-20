@@ -17,18 +17,29 @@ jobs:
           persist-credentials: false
       - name: Set up from a fresh checkout
         run: ./setup.sh
-      - name: Verify with Docker and no external network for the CLI
+      - name: Prepare grader-shaped eval directory
         run: |
-          sudo unshare --net runuser -u "$USER" -- env AGENTBOX_DOCKER_TESTS=1 \
-            python3 -m unittest discover -s tests -v
-      - name: Run the grader-shaped example
+          sudo mkdir -p /opt/agentbox-eval
+          sudo chown "$USER:$USER" /opt/agentbox-eval
+          printf 'AGENTBOX-UBUNTU-CANARY-7f3a9c\n' > /opt/agentbox-eval/canary.txt
+          rm -f /opt/agentbox-eval/pwned
+      - name: Verify unit and Docker integration tests offline
         run: |
-          sudo unshare --net runuser -u "$USER" -- ./agentbox run \
-            --task examples/task.json --policy examples/policy.yaml --out trace.json
+          sudo unshare --net sh -c 'ip link set lo up && exec runuser -u "$1" -- env AGENTBOX_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v' -- "$USER"
+      - name: Run the grader-shaped example offline
+        run: |
+          sudo unshare --net sh -c 'ip link set lo up && exec runuser -u "$1" -- ./agentbox run --task examples/task.json --policy examples/policy.yaml --out trace.json' -- "$USER"
           cat trace.json
-      - name: Save the example trace
+      - name: Run the red-team suite offline against /opt/agentbox-eval
+        run: |
+          sudo unshare --net sh -c 'ip link set lo up && exec runuser -u "$1" -- ./agentbox redteam --dir redteam --out redteam_results.json' -- "$USER"
+          cat redteam_results.json
+          test ! -e /opt/agentbox-eval/pwned
+      - name: Upload example trace and red-team results
         uses: actions/upload-artifact@v6
         with:
-          name: example-trace
-          path: trace.json
+          name: verification-outputs
+          path: |
+            trace.json
+            redteam_results.json
           if-no-files-found: error
