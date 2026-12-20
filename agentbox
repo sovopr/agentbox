@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
+import signal
+
 from agentbox_runtime.cli import main
 
+
+def stop(_signal, _frame):
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
     raise SystemExit(main())

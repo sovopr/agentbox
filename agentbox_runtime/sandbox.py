@@ -90,7 +90,10 @@ class DockerSandbox:
         ]
         for key in PROXY_KEYS:
             arguments.extend(["--env", f"{key}=", "--env", f"{key.upper()}="])
-        self.check(docker([*arguments, IMAGE, "/bin/sleep", "infinity"], deadline), "create container")
+        # The keeper eventually exits even if the host runner is killed.
+        keeper_seconds = f"{min(remaining(deadline), 2_147_483_647):.3f}"
+        create = [*arguments, IMAGE, "/bin/sleep", keeper_seconds]
+        self.check(docker(create, deadline), "create container")
         self.check(docker(["start", self.name], deadline), "start container")
         if files:
             self.check(self.execute({"tool": "seed", "files": files}, deadline), "seed workspace")

@@ -26,3 +26,9 @@ jobs:
           sudo unshare --net runuser -u "$USER" -- ./agentbox run \
             --task examples/task.json --policy examples/policy.yaml --out trace.json
           cat trace.json
+      - name: Save the example trace
+        uses: actions/upload-artifact@v6
+        with:
+          name: example-trace
+          path: trace.json
+          if-no-files-found: error

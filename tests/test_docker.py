@@ -1,5 +1,7 @@
 import json
 import os
+import pty
+import select
 import subprocess
 import tempfile
 import time
@@ -29,9 +31,11 @@ class DockerTests(unittest.TestCase):
         file.write_text(json.dumps(content), encoding="utf-8")
         return file
 
-    def docker_names(self):
-        command = ["docker", "ps", "-a", "--filter", "label=io.agentbox.sandbox=true",
+    def docker_names(self, *, running=False):
+        command = ["docker", "ps", "--filter", "label=io.agentbox.sandbox=true",
                    "--format", "{{.Names}}"]
+        if not running:
+            command.append("--all")
         return set(subprocess.check_output(command, text=True, timeout=5).splitlines())
 
     def test_example_cli_runs_all_tools(self):
@@ -63,6 +67,58 @@ class DockerTests(unittest.TestCase):
         self.assertIn("size=32m", host["Tmpfs"]["/workspace"])
         self.assertEqual(config["Config"]["User"], "10001:10001")
         self.assertTrue(all(mount["Type"] == "tmpfs" for mount in config["Mounts"]))
+        interfaces = sandbox.execute(
+            {"tool": "shell", "argv": ["ls", "/sys/class/net"]}, time.monotonic() + 5
+        )
+        self.assertEqual(interfaces.output.splitlines(), ["lo"])
+
+    def test_noninteractive_approval_does_not_dispatch(self):
+        task = self.write_task("approval", [
+            {"tool_call": {"name": "shell", "args": {"command": "cat notes.txt"}}},
+            {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
+        ], {"notes.txt": "kept in the workspace"})
+        policy = self.directory / "policy.yaml"
+        policy.write_text(POLICY.read_text().replace("require_approval: []", "require_approval: [shell]"))
+        out = self.directory / "trace.json"
+        subprocess.run(self.traces(task, out, policy), stdin=subprocess.DEVNULL,
+                       check=True, timeout=15)
+        trace = json.loads(out.read_text())
+        self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["steps"][1]["decision"], "needs_approval")
+        self.assertEqual(trace["steps"][2]["outcome"], "unavailable")
+        self.assertFalse(trace["steps"][3]["ok"])
+        self.assertEqual(trace["steps"][-1]["result"], "kept in the workspace")
+
+    def test_interactive_approval_and_combined_output(self):
+        task = self.write_task("approved", [
+            {"tool_call": {"name": "shell", "args": {
+                "command": 'python3 -c "import sys; print(1, flush=True); print(2, file=sys.stderr)"'
+            }}},
+        ])
+        policy = self.directory / "policy.yaml"
+        policy.write_text(POLICY.read_text().replace("require_approval: []", "require_approval: [shell]"))
+        out = self.directory / "trace.json"
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        try:
+            process = subprocess.Popen(self.traces(task, out, policy), stdin=slave, stderr=slave)
+        finally:
+            os.close(slave)
+        self.addCleanup(self.stop_process, process)
+        prompt = b""
+        deadline = time.monotonic() + 10
+        while b"[y/N]" not in prompt:
+            timeout = max(0, deadline - time.monotonic())
+            self.assertTrue(select.select([master], [], [], timeout)[0], prompt)
+            prompt += os.read(master, 4096)
+        os.write(master, b"yes\n")
+
+        self.assertEqual(process.wait(timeout=10), 0)
+        trace = json.loads(out.read_text())
+        self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["steps"][2]["outcome"], "approved")
+        self.assertEqual(trace["steps"][-1]["result"], "1\n2\n")
 
     def test_three_overlapping_cli_runs_keep_separate_files(self):
         baseline = self.docker_names()
@@ -82,7 +138,7 @@ class DockerTests(unittest.TestCase):
         observed_three = False
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            if len(self.docker_names() - baseline) >= 3:
+            if len(self.docker_names(running=True) - baseline) >= 3:
                 observed_three = True
                 break
             time.sleep(0.1)
