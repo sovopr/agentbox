@@ -22,7 +22,7 @@ def write_trace(path: Path, trace: dict):
             prefix=".agentbox-", suffix=".tmp", delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            json.dump(trace, stream, indent=2)
+            json.dump(trace, stream, indent=2, allow_nan=False)
             stream.write("\n")
         os.replace(temporary, path)
     finally:

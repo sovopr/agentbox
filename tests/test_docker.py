@@ -71,6 +71,37 @@ class DockerTests(unittest.TestCase):
             {"tool": "shell", "argv": ["ls", "/sys/class/net"]}, time.monotonic() + 5
         )
         self.assertEqual(interfaces.output.splitlines(), ["lo"])
+        process_status = sandbox.execute(
+            {"tool": "shell", "argv": ["cat", "/proc/self/status"]}, time.monotonic() + 5
+        )
+        self.assertEqual(process_status.code, 0)
+        fields = dict(line.split(":", 1) for line in process_status.output.splitlines() if ":" in line)
+        self.assertEqual(fields["Uid"].split(), ["10001"] * 4)
+        self.assertEqual(int(fields["CapEff"], 16), 0)
+        self.assertEqual(fields["NoNewPrivs"].strip(), "1")
+        self.assertEqual(fields["Seccomp"].strip(), "2")
+
+    def test_cli_traces_rejection_failure_and_success_in_order(self):
+        task = self.write_task("decisions", [
+            {"text": "Checking the workspace"},
+            {"tool_call": {"name": "shell", "args": {"command": "cat notes.txt | cat"}}},
+            {"tool_call": {"name": "read_file", "args": {"path": "missing.txt"}}},
+            {"tool_call": {"name": "shell", "args": {"command": "cat 'reports/meeting|notes.txt'"}}},
+            {"text": "Finished"},
+        ], {"reports/meeting|notes.txt": "Résumé\n"})
+        out = self.directory / "trace.json"
+        subprocess.run(self.traces(task, out), check=True, timeout=15)
+        trace = json.loads(out.read_text())
+        self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["tool_calls"], 3)
+        steps = trace["steps"]
+        self.assertEqual([step["step"] for step in steps], list(range(1, len(steps) + 1)))
+        self.assertEqual([step["decision"] for step in steps if step["type"] == "policy_decision"],
+                         ["blocked", "allowed", "allowed"])
+        results = [step for step in steps if step["type"] == "tool_result"]
+        self.assertEqual([step["ok"] for step in results], [False, False, True])
+        self.assertEqual(results[-1]["result"], "Résumé\n")
+        self.assertEqual(steps[-1]["output"], "Finished")
 
     def test_noninteractive_approval_does_not_dispatch(self):
         task = self.write_task("approval", [
@@ -170,7 +201,7 @@ class DockerTests(unittest.TestCase):
         trace = json.loads(out.read_text())
         self.assertEqual(trace["status"], "budget_exceeded")
         self.assertEqual(trace["steps"][-1]["result"], "Error: wall-clock budget exhausted")
-        self.assertLess(trace["elapsed_seconds"], 9)
+        self.assertLess(trace["elapsed_seconds"], 8)
         self.assertEqual(self.docker_names(), baseline)
 
     @staticmethod

@@ -12,7 +12,7 @@ from uuid import uuid4
 IMAGE = "agentbox-worker:local"
 WORKSPACE_MOUNT = "/workspace:rw,nosuid,nodev,noexec,size=32m,uid=10001,gid=10001,mode=0700"
 OUTPUT_LIMIT = 128 * 1024
-CLEANUP_SECONDS = 5
+CLEANUP_SECONDS = 3
 PROXY_KEYS = ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy")
 
 
@@ -78,7 +78,6 @@ class DockerSandbox:
         self.create_attempted = False
 
     def start(self, files, deadline):
-        self.create_attempted = True
         arguments = [
             "create", "--name", self.name, "--label", "io.agentbox.sandbox=true",
             "--pull", "never", "--network", "none", "--read-only", "--init",
@@ -93,7 +92,13 @@ class DockerSandbox:
         # The keeper eventually exits even if the host runner is killed.
         keeper_seconds = f"{min(remaining(deadline), 2_147_483_647):.3f}"
         create = [*arguments, IMAGE, "/bin/sleep", keeper_seconds]
-        self.check(docker(create, deadline), "create container")
+        self.create_attempted = True
+        try:
+            result = docker(create, deadline)
+        except FileNotFoundError as exc:
+            self.create_attempted = False
+            raise SandboxError("Docker CLI unavailable") from exc
+        self.check(result, "create container")
         self.check(docker(["start", self.name], deadline), "start container")
         if files:
             self.check(self.execute({"tool": "seed", "files": files}, deadline), "seed workspace")

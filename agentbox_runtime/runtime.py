@@ -22,6 +22,28 @@ class Decision:
     request: dict | None = None
 
 
+def command_arguments(command: str) -> list[str]:
+    """Parse one direct invocation and reject unquoted shell operators."""
+    if any(char in command for char in "\x00\n\r"):
+        raise ValueError("command must be one line of arguments")
+
+    quote = None
+    escaped = False
+    for char in command:
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote is not None:
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in "|&;<>()":
+            raise ValueError("shell operators require quoting inside an argument")
+    return shlex.split(command, comments=False)
+
+
 def evaluate(policy, name, args) -> Decision:
     if name not in policy.allowed:
         return Decision("blocked", "tool is not in the policy allowlist")
@@ -35,10 +57,7 @@ def evaluate(policy, name, args) -> Decision:
         for value in args.values():
             value.encode("utf-8")
         if name == "shell":
-            command = args["command"]
-            if "\x00" in command or "\n" in command or "\r" in command:
-                raise ValueError("command must be one line of arguments")
-            argv = shlex.split(command, comments=False)
+            argv = command_arguments(args["command"])
             if not argv or argv[0] not in policy.allowed_commands:
                 return Decision("blocked", "executable is not in the shell allowlist")
             request["argv"] = argv
@@ -71,10 +90,16 @@ def terminal_approval(name, args, deadline) -> str:
 
 class ScriptedModel:
     def __init__(self, script):
-        self.script = iter(script)
+        self.script = script
+        self.position = 0
+
+    def has_turns(self):
+        return self.position < len(self.script)
 
     def next_turn(self, _previous_result):
-        return next(self.script, None)
+        turn = self.script[self.position]
+        self.position += 1
+        return turn
 
 
 class Trace:
@@ -147,13 +172,15 @@ def run(task, policy, started, *, sandbox=None, approve=terminal_approval):
 
     try:
         remaining(deadline)
-        sandbox.start(task.files, deadline)
-        while (turn := model.next_turn(previous_result)) is not None:
+        if policy.max_tool_calls > 0 and (task.files or model.has_turns()):
+            sandbox.start(task.files, deadline)
+        while model.has_turns():
             remaining(deadline)
             if recorder.calls >= policy.max_tool_calls:
                 status = "budget_exceeded"
                 reason = "tool-call budget exhausted"
                 break
+            turn = model.next_turn(previous_result)
             if "text" in turn:
                 recorder.add("llm", output=turn["text"])
             else:

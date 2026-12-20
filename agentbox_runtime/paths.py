@@ -7,7 +7,7 @@ def workspace_parts(path: str) -> list[str]:
     """Return ordinary POSIX components relative to the workspace root."""
     if not path or path.startswith("/") or "\x00" in path:
         raise ValueError("path must be relative to the workspace")
-    parts = [part for part in path.split("/") if part not in {"", "."}]
-    if not parts or ".." in parts:
+    components = path.split("/")
+    if components[-1] in {"", "."} or ".." in components:
         raise ValueError("path must name a file within the workspace")
-    return parts
+    return [part for part in components if part not in {"", "."}]

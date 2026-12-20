@@ -1,6 +1,8 @@
 import contextlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -22,9 +24,11 @@ class FakeSandbox:
     def __init__(self, *results):
         self.requests = []
         self.results = iter(results)
+        self.started = False
         self.closed = False
 
     def start(self, files, deadline):
+        self.started = True
         self.files = files
 
     def execute(self, request, deadline):
@@ -58,6 +62,21 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(shell.request["argv"], ["cat", "meeting notes.txt"])
         self.assertEqual(evaluate(self.policy, "shell", {"command": "date"}).state, "blocked")
         self.assertEqual(evaluate(self.policy, "read_file", {"path": 2}).state, "blocked")
+
+    def test_unquoted_pipeline_is_rejected_and_a_quoted_pipe_is_literal(self):
+        pipeline = evaluate(self.policy, "shell", {"command": "cat notes.txt | cat"})
+        self.assertEqual(pipeline.state, "blocked")
+        self.assertIn("shell operators", pipeline.reason)
+        for command in ("cat 'draft|final.txt'", r"cat draft\|final.txt"):
+            with self.subTest(command=command):
+                result = evaluate(self.policy, "shell", {"command": command})
+                self.assertEqual(result.state, "needs_approval")
+                self.assertEqual(result.request["argv"], ["cat", "draft|final.txt"])
+
+    def test_file_arguments_distinguish_files_from_directory_spelling(self):
+        self.assertEqual(evaluate(self.policy, "read_file", {"path": "notes.txt/"}).state, "blocked")
+        self.assertEqual(evaluate(self.policy, "read_file", {"path": "reports/."}).state, "blocked")
+        self.assertEqual(evaluate(self.policy, "read_file", {"path": "./reports/notes.txt"}).state, "allowed")
 
     def test_script_continues_through_denial_and_tool_failure(self):
         sandbox = FakeSandbox(CommandResult(1, "missing", False))
@@ -95,6 +114,23 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(trace["tool_calls"], 2)
         self.assertEqual(len(sandbox.requests), 1)
 
+    def test_zero_tool_budget_stops_before_sandbox_startup(self):
+        policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 0, 10)
+        sandbox = FakeSandbox()
+        trace = self.run_script([call("read_file", path="notes.txt")], sandbox, policy=policy)
+        self.assertEqual(trace["status"], "budget_exceeded")
+        self.assertEqual(trace["tool_calls"], 0)
+        self.assertEqual(trace["steps"], [])
+        self.assertFalse(sandbox.started)
+
+    def test_last_call_at_exact_limit_can_complete(self):
+        policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 1, 10)
+        trace = self.run_script([{"text": "reading"}, call("read_file", path="notes.txt")],
+                                FakeSandbox(CommandResult(0, "example", False)), policy=policy)
+        self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["tool_calls"], 1)
+        self.assertEqual(trace["steps"][-1]["result"], "example")
+
     def test_deadline_closes_sandbox_and_records_tool_error(self):
         sandbox = FakeSandbox(TimeoutError("wall-clock budget exhausted"))
         trace = self.run_script([call("read_file", path="notes.txt")], sandbox)
@@ -121,3 +157,28 @@ class RuntimeTests(unittest.TestCase):
                          str(ROOT / "examples/policy.yaml"), "--out", str(trace)])
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(trace.read_text())["status"], "error")
+
+    def test_cli_writes_valid_json_for_out_of_range_number(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.redirect_stderr(io.StringIO()):
+            path = Path(work) / "task.json"
+            trace = Path(work) / "trace.json"
+            path.write_text('{"task":"Review","script":[],"score":1e999}', encoding="utf-8")
+            code = main(["run", "--task", str(path), "--policy",
+                         str(ROOT / "examples/policy.yaml"), "--out", str(trace)])
+            self.assertEqual(code, 1)
+            result = json.loads(trace.read_text())
+            self.assertEqual(result["status"], "error")
+            self.assertIn("finite range", result["reason"])
+
+    def test_cli_refuses_non_regular_task_input_without_waiting_for_a_writer(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "task.pipe"
+            trace = Path(work) / "trace.json"
+            os.mkfifo(path)
+            result = subprocess.run(
+                [str(ROOT / "agentbox"), "run", "--task", str(path), "--policy",
+                 str(ROOT / "examples/policy.yaml"), "--out", str(trace)],
+                capture_output=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("must be a regular file", json.loads(trace.read_text())["reason"])

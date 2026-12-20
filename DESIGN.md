@@ -22,7 +22,7 @@ File tools and fixtures use a common relative path rule. The worker walks each p
 
 # Policy enforcement
 
-The runner checks the tool allowlist, exact argument types, and either the workspace path format or the executable allowlist. The worker resolves the approved executable in image-owned directories. Shell parsing produces one argument vector and invokes it directly. An allowlisted interpreter has the permissions of the sandbox user, including the ability to process arbitrary code inside that boundary.
+The runner checks the tool allowlist, exact argument types, and either the workspace path format or the executable allowlist. Shell parsing rejects unquoted operators and produces one argument vector. The worker resolves the approved executable in image-owned directories and invokes it directly. An allowlisted interpreter has the permissions of the sandbox user, including the ability to process arbitrary code inside that boundary.
 
 Approval is tied to a single validated request. Missing interaction, a negative answer, or expiry prevents dispatch. The trace records the decision, approval outcome when applicable, and the tool result. A failed or blocked call consumes budget and the next scripted turn can still run.
 

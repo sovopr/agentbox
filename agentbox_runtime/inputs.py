@@ -2,6 +2,8 @@
 
 import json
 import math
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,7 +45,10 @@ class Task:
 
 
 def read_bounded(path: Path, limit: int) -> str:
-    with path.open("rb") as file:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError(f"{path.name} must be a regular file")
         content = file.read(limit + 1)
     if len(content) > limit:
         raise ValueError(f"{path.name} exceeds the {limit}-byte input limit")
@@ -98,11 +103,19 @@ def reject_json_constant(value):
     raise ValueError(f"invalid JSON number: {value}")
 
 
+def finite_json_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("task contains a number outside the supported finite range")
+    return number
+
+
 def load_task(path: Path) -> Task:
     value = json.loads(
         read_bounded(path, 1024 * 1024),
         object_pairs_hook=unique_json_object,
         parse_constant=reject_json_constant,
+        parse_float=finite_json_float,
     )
     task = mapping(value, "task file")
     if not isinstance(task.get("task"), str):

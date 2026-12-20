@@ -20,4 +20,4 @@ No attack cases are included in this iteration.
 
 # Threat model
 
-Task authors control seeded files, scripted text, and tool arguments. Workspace content and outputs are untrusted. The scripted model follows its script independently of file contents, so the runner never grants permission based on instructions inside a file. Policy files and the application invocation belong to the operator. They define what work the agent may request. Container restrictions apply even to requests that policy allows.
+Task authors control seeded files, scripted text, and tool arguments. Workspace content and outputs are untrusted. The scripted model follows its script independently of file contents. A future model may act on misleading instructions from the workspace or invent its own requests. In either case the host checks the emitted tool request against the operator’s policy before dispatch. Container restrictions apply even to requests the policy allows.
