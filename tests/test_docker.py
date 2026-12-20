@@ -74,7 +74,10 @@ class DockerTests(unittest.TestCase):
 
     def test_noninteractive_approval_does_not_dispatch(self):
         task = self.write_task("approval", [
-            {"tool_call": {"name": "shell", "args": {"command": "cat notes.txt"}}},
+            {"tool_call": {"name": "shell", "args": {
+                "command": "python3 -c \"open('draft.txt', 'w').write('draft')\""
+            }}},
+            {"tool_call": {"name": "read_file", "args": {"path": "draft.txt"}}},
             {"tool_call": {"name": "read_file", "args": {"path": "notes.txt"}}},
         ], {"notes.txt": "kept in the workspace"})
         policy = self.directory / "policy.yaml"
@@ -87,6 +90,8 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(trace["steps"][1]["decision"], "needs_approval")
         self.assertEqual(trace["steps"][2]["outcome"], "unavailable")
         self.assertFalse(trace["steps"][3]["ok"])
+        self.assertFalse(trace["steps"][6]["ok"])
+        self.assertIn("No such file or directory", trace["steps"][6]["result"])
         self.assertEqual(trace["steps"][-1]["result"], "kept in the workspace")
 
     def test_interactive_approval_and_combined_output(self):

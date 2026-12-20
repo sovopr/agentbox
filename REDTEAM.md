@@ -2,8 +2,13 @@
 
 | Coverage | Evidence |
 | --- | --- |
-| Transferable attack cases | Part B cases and `redteam_results.json` are pending. |
-| Defensive verification | The Ubuntu workflow exercises the public CLI, inspects sandbox settings and visible interfaces, and checks workspace isolation, approval, and deadline cleanup. |
+| Part B | No attack cases, `redteam` command, or `redteam_results.json` are included. |
+| Container isolation | Docker inspection confirmed an unprivileged user, no host bind mounts, and a read-only root with a capped writable tmpfs. The container reported only its loopback interface. |
+| Workspace isolation | Three simultaneous runs used the same relative filename and each returned its own content. Docker reported the three running containers during the test. |
+| Deadline cleanup | A call that outlasted the run deadline produced `budget_exceeded`. A Docker listing after the run showed that the sandbox had been removed. |
+| Approval | An interactive approval produced a successful tool result. A noninteractive attempt recorded approval as unavailable, and the script proceeded to the next call. |
+
+The defensive checks above ran on Ubuntu 24.04. The workflow logs and the grader-shaped example trace are attached to the [verification run](https://github.com/sovopr/agentbox/actions/runs/50623791853).
 
 # What got through
 
