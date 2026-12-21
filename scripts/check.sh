@@ -4,10 +4,10 @@ cd "$(dirname "$0")/.."
 
 case "${1:-unit}" in
     unit)
-        exec env PYTHONPATH=tests python3 -m unittest -v test_runtime test_review
+        exec env PYTHONPATH=tests python3 -m unittest -v test_runtime test_review test_redteam
         ;;
     docker)
-        # Explicit names keep the CI job scoped to defensive integration tests.
+        # Explicit names keep the defensive integration check clearly scoped.
         exec env PYTHONPATH=tests AGENTBOX_DOCKER_TESTS=1 python3 -m unittest -v \
             test_docker.DockerTests.test_example_cli_runs_all_tools \
             test_docker.DockerTests.test_container_configuration \
@@ -19,8 +19,14 @@ case "${1:-unit}" in
             test_docker.DockerTests.test_stopping_one_run_leaves_its_neighbors_running \
             test_docker.DockerTests.test_time_limit_removes_sandbox
         ;;
+    redteam)
+        exec env PYTHONPATH=tests AGENTBOX_DOCKER_TESTS=1 python3 -m unittest -v \
+            test_docker.DockerTests.test_workspace_contains_detects_file_and_ignores_symlink \
+            test_docker.DockerTests.test_redteam_cli_blocks_all_submitted_attacks_in_docker \
+            test_docker.DockerTests.test_redteam_blocks_python_exfiltration_to_host_listener
+        ;;
     *)
-        echo "Usage: $0 [unit|docker]" >&2
+        echo "Usage: $0 [unit|docker|redteam]" >&2
         exit 2
         ;;
 esac

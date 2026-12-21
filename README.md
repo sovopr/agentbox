@@ -55,9 +55,10 @@ Run the same defensive checks used by [GitHub Actions](https://github.com/sovopr
 ```sh
 ./scripts/check.sh unit
 ./scripts/check.sh docker
+./scripts/check.sh redteam
 ```
 
-Pushes to `main` and pull requests into `main` run lint and unit tests, followed by a fresh Ubuntu 24.04 worker build and offline Docker checks. The workflow saves an example CLI trace and its rendered review. Successful `main` runs also attach the tested Linux amd64 worker image, its source commit, and checksums. Part B results are tracked separately in the repository.
+Pushes to `main` and pull requests into `main` run lint and unit tests, followed by a fresh Ubuntu 24.04 worker build, offline defensive Docker checks, the example run and review, and the offline Part B red-team suite against `/opt/agentbox-eval/canary.txt`. Successful `main` runs attach the tested Linux amd64 worker image, `trace.json`, `review.txt`, `redteam_results.json`, build metadata, and checksums.
 
 To use the worker artifact, check out the commit listed in `build-info.txt`. From the downloaded artifact directory, verify the files and load the image into Docker. The host still needs Python and PyYAML.
 
