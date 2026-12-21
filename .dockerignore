@@ -1,7 +1,8 @@
-# Limit the build context to the Dockerfile and the two files the worker needs.
+# Limit the build context to the Dockerfile and the files the worker needs.
 *
 !Dockerfile
 !agentbox_runtime/
 agentbox_runtime/*
 !agentbox_runtime/paths.py
 !agentbox_runtime/worker.py
+!agentbox_runtime/tool_status.py

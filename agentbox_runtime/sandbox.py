@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass
 from uuid import uuid4
 
+from .tool_status import ToolStatus, split_tool_status
+
 # setup.sh builds this local image before the runner is used offline.
 IMAGE = "agentbox-worker:local"
 # This private, size-limited filesystem is writable by the worker's UID and GID.
@@ -22,10 +24,11 @@ PROXY_KEYS = ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy")
 
 @dataclass(frozen=True)
 class CommandResult:
-    # Keep the exit code separate from output so an empty success differs from a silent failure.
+    # This is Docker's own return code. The worker receipt holds the tool's exit code.
     code: int
     output: str
     truncated: bool
+    tool_status: ToolStatus = ToolStatus()
 
 
 class SandboxError(Exception):
@@ -40,7 +43,7 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
-def docker(arguments, deadline, payload=None) -> CommandResult:
+def docker(arguments, deadline, payload=None, *, expect_tool_status=False) -> CommandResult:
     remaining(deadline)
     with tempfile.TemporaryFile() as input_file:
         if payload is not None:
@@ -48,42 +51,49 @@ def docker(arguments, deadline, payload=None) -> CommandResult:
             input_file.write(json.dumps(payload).encode("ascii"))
             input_file.seek(0)
         # Launch Docker directly. The runner builds the argument list and sends tool data via stdin.
-        process = subprocess.Popen(
+        with subprocess.Popen(
             ["docker", *arguments],
             stdin=input_file if payload is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        # Retain a bounded prefix while continuing to drain the pipe.
-        output = bytearray()
-        truncated = False
-        try:
-            with process.stdout as pipe, selectors.DefaultSelector() as selector:
-                selector.register(pipe, selectors.EVENT_READ)
-                while True:
-                    # Keep waiting in bounded intervals and recompute the remaining run time.
-                    if not selector.select(min(remaining(deadline), 60)):
+            stderr=subprocess.PIPE if expect_tool_status else subprocess.STDOUT,
+        ) as process:
+            # Keep bounded prefixes. Continue draining both streams so neither blocks the worker.
+            output, diagnostics = bytearray(), bytearray()
+            truncated = False
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ, output)
+                    if process.stderr is not None:
+                        selector.register(process.stderr, selectors.EVENT_READ, diagnostics)
+                    while selector.get_map():
+                        for key, _ in selector.select(min(remaining(deadline), 60)):
+                            chunk = os.read(key.fd, 65536)
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                continue
+                            room = OUTPUT_LIMIT - len(key.data)
+                            key.data.extend(chunk[:room])
+                            truncated |= len(chunk) > room
+                # EOF can come before the Docker client itself has exited.
+                while process.poll() is None:
+                    try:
+                        process.wait(timeout=min(remaining(deadline), 60))
+                    except subprocess.TimeoutExpired:
                         continue
-                    chunk = os.read(pipe.fileno(), 65536)
-                    if not chunk:
-                        # EOF means there are no more bytes to capture.
-                        break
-                    room = OUTPUT_LIMIT - len(output)
-                    output.extend(chunk[:room])
-                    truncated |= len(chunk) > room
-            # A closed output pipe does not necessarily mean the Docker command has exited.
-            while process.poll() is None:
-                try:
-                    process.wait(timeout=min(remaining(deadline), 60))
-                except subprocess.TimeoutExpired:
-                    continue
-        finally:
-            if process.poll() is None:
-                # Stop and reap the local CLI process. DockerSandbox.close removes the container.
-                process.kill()
-                process.wait()
+            finally:
+                if process.poll() is None:
+                    # This reaps the local CLI. DockerSandbox.close removes the container.
+                    process.kill()
+                    process.wait()
+
+    # The tool's stdout and stderr are combined by the worker on the output stream.
+    # Strip the receipt, but keep any Docker diagnostics inside the same output cap.
+    status, diagnostic_text = split_tool_status(bytes(diagnostics))
+    room = OUTPUT_LIMIT - len(output)
+    output.extend(diagnostic_text[:room])
+    truncated |= len(diagnostic_text) > room
     # Shell output may contain invalid UTF-8. Keep the trace readable with replacement characters.
-    return CommandResult(process.returncode, output.decode("utf-8", errors="replace"), truncated)
+    return CommandResult(process.returncode, output.decode("utf-8", errors="replace"), truncated, status)
 
 
 class DockerSandbox:
@@ -135,11 +145,16 @@ class DockerSandbox:
 
     def execute(self, request, deadline) -> CommandResult:
         # Docker opens stdin for one JSON request. Python skips bytecode writes and user settings.
+        expect_tool_status = request["tool"] in {"read_file", "write_file", "shell"}
+        if expect_tool_status:
+            # Set this on the host after validation. It is never an agent-controlled argument.
+            request = {**request, "report_tool_status": True}
         return docker(
             ["exec", "--interactive", self.name, "/usr/local/bin/python3", "-B", "-E", "-s",
              "/agentbox/worker.py"],
             deadline,
             request,
+            expect_tool_status=expect_tool_status,
         )
 
     def workspace_contains(self, needle: bytes, timeout: float = 3.0) -> bool:

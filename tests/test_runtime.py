@@ -6,12 +6,14 @@ import subprocess
 import tempfile
 import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 
 from agentbox_runtime.cli import main
 from agentbox_runtime.inputs import Policy, Task, load_policy, load_task
 from agentbox_runtime.runtime import evaluate, run
 from agentbox_runtime.sandbox import CommandResult
+from agentbox_runtime.tool_status import ToolStatus, split_tool_status
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -121,6 +123,51 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(trace["steps"][3]["result"], "example")
         self.assertEqual(len(sandbox.requests), 1)
 
+    def test_trace_links_call_events_and_separates_dispatch_from_execution(self):
+        sandbox = FakeSandbox(CommandResult(7, "finished with a problem", False, ToolStatus(True, 7)))
+        trace = self.run_script([
+            {"text": "Starting"},
+            call("write_file", path="notes.txt/", content="not written"),
+            call("shell", command="cat notes.txt"),
+        ], sandbox, approval=lambda *_: "approved")
+
+        steps = trace["steps"]
+        self.assertNotIn("call_id", steps[0])
+        self.assertEqual([step["call_id"] for step in steps[1:]],
+                         ["call-1"] * 3 + ["call-2"] * 4)
+        for step in steps:
+            self.assertEqual(datetime.fromisoformat(step["timestamp"]).tzinfo, UTC)
+
+        denied, failed = steps[3], steps[-1]
+        self.assertFalse(denied["dispatched"])
+        self.assertIs(denied["executed"], False)
+        self.assertIsNone(denied["exit_code"])
+        self.assertIsNone(denied["backend_exit_code"])
+        self.assertTrue(failed["dispatched"])
+        self.assertIs(failed["executed"], True)
+        self.assertEqual(failed["exit_code"], 7)
+        self.assertEqual(failed["backend_exit_code"], 7)
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["result"], "Tool failed (exit 7): finished with a problem")
+        self.assertGreaterEqual(denied["duration_seconds"], 0)
+        self.assertGreaterEqual(failed["duration_seconds"], 0)
+
+    def test_missing_worker_receipt_does_not_claim_a_command_exit(self):
+        sandbox = FakeSandbox(CommandResult(125, "Docker unavailable", False))
+        trace = self.run_script([call("read_file", path="notes.txt")], sandbox)
+        result = trace["steps"][-1]
+        self.assertTrue(result["dispatched"])
+        self.assertIsNone(result["executed"])
+        self.assertIsNone(result["exit_code"])
+        self.assertEqual(result["backend_exit_code"], 125)
+
+    def test_worker_receipt_preserves_diagnostics_and_requires_one_outcome(self):
+        receipt = ToolStatus(True, 7).encode()
+        status, diagnostics = split_tool_status(b"Docker warning\n" + receipt)
+        self.assertEqual(status, ToolStatus(True, 7))
+        self.assertEqual(diagnostics, b"Docker warning\n")
+        self.assertEqual(split_tool_status(receipt + receipt)[0], ToolStatus())
+
     def test_blocked_and_failed_calls_count_toward_budget(self):
         # One denial and one worker failure spend both slots. The draft write never dispatches.
         policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 2, 10)
@@ -207,6 +254,9 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(trace["status"], "budget_exceeded")
         self.assertEqual(trace["steps"][-1]["type"], "tool_result")
         self.assertFalse(trace["steps"][-1]["ok"])
+        self.assertTrue(trace["steps"][-1]["dispatched"])
+        self.assertIsNone(trace["steps"][-1]["executed"])
+        self.assertIsNone(trace["steps"][-1]["exit_code"])
 
     def test_fixture_inputs_and_duplicate_policy_keys(self):
         # Check the shipped examples and make sure a later key cannot silently replace an earlier one.

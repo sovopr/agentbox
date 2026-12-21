@@ -44,7 +44,7 @@ jobs:
       - name: Lint Python runtime and defensive tests
         run: |
           "$RUNNER_TEMP/agentbox-lint/bin/ruff" check --output-format github \
-            agentbox agentbox_runtime/{__init__,cli,inputs,paths,review,runtime,sandbox,worker}.py \
+            agentbox agentbox_runtime/{__init__,cli,inputs,paths,review,runtime,sandbox,tool_status,worker}.py \
             examples/three_agents.py tests/{test_runtime,test_review,test_docker}.py
       - name: Run unit tests
         run: ./scripts/check.sh unit
@@ -78,6 +78,9 @@ jobs:
           results = [step for step in trace["steps"] if step["type"] == "tool_result"]
           assert trace["status"] == "completed"
           assert len(results) == 3 and all(step["ok"] for step in results)
+          assert all(step["executed"] is True and step["exit_code"] == 0 for step in results)
+          assert [step["call_id"] for step in results] == ["call-1", "call-2", "call-3"]
+          assert all(step["timestamp"] and step["duration_seconds"] >= 0 for step in results)
           PY
       - name: Package the tested worker on main
         if: github.ref == 'refs/heads/main'

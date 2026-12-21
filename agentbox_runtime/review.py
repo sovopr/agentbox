@@ -26,6 +26,10 @@ def preview(value):
     return text
 
 
+def display_fields(step, field_names):
+    return " ".join(f"{field}={preview(step[field])}" for field in field_names if field in step)
+
+
 def review_trace(path: Path) -> str:
     trace = json.loads(read_bounded(path, TRACE_FILE_LIMIT), parse_constant=reject_json_constant)
     if not isinstance(trace, dict):
@@ -50,9 +54,14 @@ def review_trace(path: Path) -> str:
 
         # Keep additional event types visible so older viewers can still read extended traces.
         if kind in EVENT_FIELDS:
-            fields = (f"{field}={preview(step[field])}" for field in EVENT_FIELDS[kind] if field in step)
-            detail = " ".join(fields)
+            detail = display_fields(step, ("call_id", *EVENT_FIELDS[kind]))
             timeline.append(f"{number:>4}  {kind:<16} {detail}".rstrip())
+            # Keep receipts and timing below the main line so they are easy to scan.
+            # The same viewer can read an older trace that has neither group.
+            for group in (("timestamp", "duration_seconds"),
+                          ("dispatched", "executed", "exit_code", "backend_exit_code")):
+                if detail := display_fields(step, group):
+                    timeline.append(f"      {detail}")
         else:
             timeline.append(f"{number:>4}  event {preview(step)}")
 

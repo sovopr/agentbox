@@ -54,6 +54,7 @@ class DockerTests(unittest.TestCase):
             "Agreed to test the sandbox on Ubuntu.\n", "File written.\n",
             "The team will test the sandbox on Ubuntu.\n",
         ])
+        self.assertTrue(all(step["executed"] and step["exit_code"] == 0 for step in results))
         self.assertEqual(trace["steps"][-1]["output"], "Summary saved.")
 
     def test_container_configuration(self):
@@ -180,6 +181,27 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(trace["status"], "completed")
         self.assertEqual(trace["steps"][2]["outcome"], "approved")
         self.assertEqual(trace["steps"][-1]["result"], "1\n2\n")
+
+    def test_worker_reports_program_exit_separately_from_a_launch_failure(self):
+        sandbox = DockerSandbox()
+        self.addCleanup(sandbox.close)
+        deadline = time.monotonic() + 15
+        sandbox.start({}, deadline)
+        complete = sandbox.execute({
+            "tool": "shell", "argv": ["python3", "-c", "import sys; print('done'); sys.exit(7)"],
+        }, deadline)
+        self.assertEqual(complete.output, "done\n")
+        self.assertTrue(complete.tool_status.executed)
+        self.assertEqual(complete.tool_status.exit_code, 7)
+        self.assertEqual(complete.code, 7)
+
+        unavailable = sandbox.execute({
+            "tool": "shell", "argv": ["agentbox-no-such-executable"],
+        }, deadline)
+        self.assertIn("command unavailable", unavailable.output)
+        self.assertIs(unavailable.tool_status.executed, False)
+        self.assertIsNone(unavailable.tool_status.exit_code)
+        self.assertNotEqual(unavailable.code, 0)
 
     def start_overlapping_runs(self):
         # Record existing containers so this test can identify the ones it starts.

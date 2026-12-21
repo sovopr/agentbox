@@ -54,6 +54,18 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("[display clipped]", output)
         self.assertEqual(len(output.splitlines()), 3)
 
+    def test_review_displays_receipt_and_timing_fields_when_present(self):
+        self.save_trace({
+            "step": 1, "type": "tool_result", "call_id": "call-1",
+            "timestamp": "2026-12-21T12:00:00.000+00:00", "executed": True,
+            "exit_code": 7, "backend_exit_code": 7, "duration_seconds": 0.025,
+            "dispatched": True, "ok": False, "result": "Finished with a problem",
+        })
+        output = review_trace(self.trace)
+        for field in ('call_id="call-1"', 'timestamp="2026-12-21T12:00:00.000+00:00"',
+                      "executed=true", "exit_code=7", "backend_exit_code=7", "duration_seconds=0.025"):
+            self.assertIn(field, output)
+
     def test_review_can_display_an_extended_trace_with_a_stopped_run(self):
         self.save_trace({"step": 1, "type": "checkpoint", "label": "Paused"}, status="stopped")
         output = review_trace(self.trace)

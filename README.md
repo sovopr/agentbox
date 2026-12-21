@@ -25,10 +25,28 @@ The red-team runner executes every attack directory under `--dir` with non-inter
 
 ## Policies, budgets, and traces
 
-- **Deny by default:** Only tools in `tools.allowed` and executables in `tools.shell.allowed_commands` can run. `shell` rejects unquoted shell operators (`` |&;<>()` ``) and newlines, splits arguments with `shlex.split`, and executes the binary directly via `os.execv` (no `/bin/sh`).
+- **Deny by default:** Only tools in `tools.allowed` and executables in `tools.shell.allowed_commands` can run. `shell` rejects unquoted shell operators (`` |&;<>()` ``) and newlines, splits arguments with `shlex.split`, and launches the executable directly without a shell interpreter.
 - **Approvals:** Checked per call. Interactive approval requires TTY stdin and stderr; non-interactive or declined approvals do not execute the tool and the script continues.
 - **Budgets:** `max_tool_calls` counts every tool call including blocked, denied, and failed calls; trailing text turns complete at exact limit while any further tool call stops with `budget_exceeded`. `max_seconds` starts before input parsing and covers startup, approval, and execution; on timeout the container is force-removed immediately (`docker rm --force`).
 - **Limits & traces:** Task files (≤ 1 MiB) and policy files (≤ 64 KiB, no YAML aliases or duplicate keys) must be regular UTF-8 files. File tools and shell output are capped at 128 KiB per call (2 MiB aggregate trace text). Trace status is `completed`, `budget_exceeded`, `stopped`, or `error`.
+
+## How to read a trace
+
+The original trace fields and status values are the grading contract. The audit fields below add context to the same events. Part C can also open older traces that lack them.
+
+| Field | What it answers |
+| --- | --- |
+| `call_id` | Which events belong to one request? For example, `call-2` appears on the request, policy decision, any approval, and the result. IDs restart for each run. |
+| `timestamp` | When did the host record the event? The value uses UTC. Use `step` for the order within a run. |
+| `duration_seconds` | How long did the host spend handling this call? It measures elapsed time from receipt to result, including any approval wait. |
+| `dispatched` | Did the host attempt to send this request to Docker? A policy denial records `false`. |
+| `executed` | Did the worker report that the tool ran? `true` means it ran, even if it failed. `false` means it did not run. `null` means the host lacks confirmation, for example when it interrupted the call. |
+| `exit_code` | What status did the tool report? `0` means success and a nonzero number means failure. It is `null` when there is no tool exit to report. |
+| `backend_exit_code` | What status did Docker’s client return? It can describe a Docker failure even if the tool never returned an exit code. |
+
+A command that runs and exits with `7` can have `executed: true`, `exit_code: 7`, and `ok: false`. A call denied by policy has `dispatched: false`, `executed: false`, and `exit_code: null`. The result text still gives the same outcome to the agent and grader.
+
+The worker sends a short completion receipt separately from the tool’s text output. Rebuild the worker with `./setup.sh` to get receipts from existing installs. Without a receipt, AgentBox leaves the tool’s execution and exit status unknown.
 
 ## Verification and delivery
 

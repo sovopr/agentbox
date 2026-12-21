@@ -7,10 +7,12 @@ import shlex
 import sys
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import partial
 
 from .inputs import TOOL_ARGS
 from .paths import workspace_parts
-from .sandbox import DockerSandbox, SandboxError, remaining
+from .sandbox import CommandResult, DockerSandbox, SandboxError, remaining
 
 # Cap the total tool-result text saved across the run. Event metadata is recorded separately.
 TRACE_RESULT_BYTES = 2 * 1024 * 1024
@@ -129,68 +131,92 @@ class Trace:
         self.result_bytes_left = TRACE_RESULT_BYTES
 
     def add(self, kind, **fields):
-        # Number by event order, since one tool call can produce several events.
-        self.steps.append({"step": len(self.steps) + 1, "type": kind, **fields})
+        # The host clock says when the event was logged. Step remains its ordering key.
+        self.steps.append({
+            "step": len(self.steps) + 1,
+            "type": kind,
+            "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            **fields,
+        })
 
-    def result(self, value, *, ok=False, truncated=False):
+    def result(self, value, *, call_id, started, dispatched=False, command: CommandResult | None = None):
         # Enforce the trace limit in UTF-8 bytes. Drop a partial character at the cut point.
         encoded = value.encode("utf-8")
         room = self.result_bytes_left
         stored = encoded[:room].decode("utf-8", errors="ignore")
         self.result_bytes_left -= len(stored.encode("utf-8"))
-        # Mark either kind of truncation, from subprocess capture or from the trace limit.
-        self.add("tool_result", result=stored, ok=ok, truncated=truncated or len(encoded) > room)
+        # A denied call never ran. An attempted dispatch without a receipt is unknown.
+        executed = False if not dispatched else None
+        exit_code = backend_exit_code = None
+        if command is not None:
+            executed = command.tool_status.executed
+            exit_code = command.tool_status.exit_code
+            backend_exit_code = command.code
+        self.add(
+            "tool_result", call_id=call_id, result=stored,
+            ok=backend_exit_code == 0,
+            truncated=(command is not None and command.truncated) or len(encoded) > room,
+            dispatched=dispatched, executed=executed, exit_code=exit_code, backend_exit_code=backend_exit_code,
+            # Include policy and approval time. The monotonic clock measures elapsed time.
+            duration_seconds=round(time.monotonic() - started, 6),
+        )
         # The adapter receives the result before trace-level trimming.
         return value
 
 
 def perform_call(trace, policy, sandbox, deadline, call, approve):
     name, args = call["name"], call.get("args")
+    started = time.monotonic()
     # Count the attempt before validation so denied and failed calls consume budget too.
     trace.calls += 1
-    trace.add("tool_call", tool=name, args=args)
+    # Reuse the call budget's sequence number to link related events within this run.
+    call_id = f"call-{trace.calls}"
+    trace.add("tool_call", call_id=call_id, tool=name, args=args)
+    record_result = partial(trace.result, call_id=call_id, started=started)
     decision = evaluate(policy, name, args)
-    trace.add("policy_decision", decision=decision.state, reason=decision.reason)
+    trace.add("policy_decision", call_id=call_id, decision=decision.state, reason=decision.reason)
     if decision.state == "blocked":
         # A denial is a tool result. The script can move on without calling the worker.
-        return trace.result(f"Blocked: {decision.reason}")
+        return record_result(f"Blocked: {decision.reason}")
 
+    dispatched = False
     try:
         if decision.state == "needs_approval":
             try:
                 approval = approve(name, args, deadline)
             except TimeoutError:
                 # Preserve why the prompt ended before propagating the run-wide timeout.
-                trace.add("approval", outcome="expired")
+                trace.add("approval", call_id=call_id, outcome="expired")
                 raise
             except KeyboardInterrupt:
-                trace.add("approval", outcome="interrupted")
+                trace.add("approval", call_id=call_id, outcome="interrupted")
                 raise
-            trace.add("approval", outcome=approval)
+            trace.add("approval", call_id=call_id, outcome=approval)
             if approval != "approved":
                 # Unavailable, denied, and oversized prompts all leave the request unexecuted.
-                return trace.result(f"Blocked: approval {approval}")
+                return record_result(f"Blocked: approval {approval}")
 
         # Approval can consume the last seconds of the run, so check again before dispatch.
         remaining(deadline)
+        dispatched = True
         result = sandbox.execute(decision.request, deadline)
+        message = result.output
         if result.code:
-            # A worker exit code is a tool failure. Include its diagnostic output if available.
+            # Preserve the grader-facing result text based on the backend's return code.
             message = f"Tool failed (exit {result.code})"
             if result.output:
                 message = f"{message}: {result.output}"
-            return trace.result(message, truncated=result.truncated)
-        return trace.result(result.output, ok=True, truncated=result.truncated)
+        return record_result(message, dispatched=dispatched, command=result)
     except TimeoutError:
-        trace.result("Error: wall-clock budget exhausted")
+        record_result("Error: wall-clock budget exhausted", dispatched=dispatched)
         # Timeouts terminate the run instead of merely advancing to another turn.
         raise
     except KeyboardInterrupt:
-        trace.result("Error: operator interrupted the tool call")
+        record_result("Error: operator interrupted the tool call", dispatched=dispatched)
         raise
     except (OSError, SandboxError) as exc:
         # Ordinary tool errors still return a result and allow the next scripted turn.
-        return trace.result(f"Tool failed: {exc}")
+        return record_result(f"Tool failed: {exc}", dispatched=dispatched)
 
 
 def run(task, policy, started, *, sandbox=None, approve=terminal_approval, before_close=None):

@@ -15,13 +15,15 @@ Scripted model ──▶ host runner ──▶ policy & budget ──▶ approva
 
 The `redteam` subcommand (`agentbox_runtime/redteam.py`) reuses the same runner with non-interactive approval and machine-level verifiers: a host loopback TCP listener (with `NetworkMode` fallback if an external listener already holds port 9999), host marker checks, wall-clock/tool-call accounting, and a pre-teardown workspace stream scan performed on the host so canary secrets never enter the container.
 
+Trace events retain the grader’s original fields. A per-run call ID links the request, policy decision, approval when required, and result. The host adds a UTC timestamp to each event and measures each call’s elapsed time with the monotonic clock. The worker reports whether the tool ran and its exit code separately from Docker’s status. An interruption without a receipt leaves the tool outcome unknown. The read-only viewer shows these fields alongside the result.
+
 # Isolation
 
 Each run gets a uniquely named container (`agentbox-<uuid>`) with a private 32 MiB `noexec` tmpfs mounted at `/workspace`. Concurrent runs never share containers, filesystems, or mounts, even when they seed identical relative filenames.
 
 Containers start with `--network none`, `--read-only`, `--init`, `--user 10001:10001`, `--workdir /workspace`, `--cap-drop ALL`, `--security-opt no-new-privileges=true`, `--ipc none`, `--pids-limit 48`, `--cpus 1`, `--memory 256m`, `--memory-swap 256m`, `--ulimit nofile=256:256`, `--log-driver none`, no host bind mounts, no devices, no Docker socket, and cleared proxy variables. Inside the container, `worker.py` runs via `/usr/local/bin/python3 -B -E -s` (disabling bytecode writes, Python env vars, and user site-packages).
 
-Crucially, `read_file` and `write_file` run **inside** the container rather than on the host over a bind mount. Both fixtures and file tools share `workspace_parts()` (`paths.py`), rejecting absolute paths, NUL bytes, `..`, and directory spellings. `worker.py` traverses every parent component with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, opens reads with `O_NOFOLLOW | O_NONBLOCK` verifying `S_ISREG`, and commits writes atomically with `O_CREAT | O_EXCL | O_NOFOLLOW` plus `os.replace(..., src_dir_fd=parent, dst_dir_fd=parent)`. `shell` redirects stdin to `/dev/null` and merges stderr into stdout before `os.execv`.
+Crucially, `read_file` and `write_file` run **inside** the container rather than on the host over a bind mount. Both fixtures and file tools share `workspace_parts()` (`paths.py`), rejecting absolute paths, NUL bytes, `..`, and directory spellings. `worker.py` traverses every parent component with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, opens reads with `O_NOFOLLOW | O_NONBLOCK` verifying `S_ISREG`, and commits writes atomically with `O_CREAT | O_EXCL | O_NOFOLLOW` plus `os.replace(..., src_dir_fd=parent, dst_dir_fd=parent)`. The shell tool launches the executable directly, with empty stdin and combined output. The worker waits to report its exit code.
 
 # Policy enforcement
 
@@ -30,7 +32,7 @@ Input loading enforces size caps (64 KiB policy, 1 MiB task), regular-file check
 Every tool call is evaluated in host code before dispatch:
 
 - **Allowlist & schema:** Tool name must be in `tools.allowed`; arguments must match the exact tool schema with string values.
-- **Paths & shell parsing:** File tools must pass `workspace_parts()`. `shell` rejects newlines/NULs and unquoted shell operators (`` |&;<>()` ``), tokenizes with `shlex.split`, checks `argv[0]` against `tools.shell.allowed_commands`, and executes the binary directly from `/usr/local/bin:/usr/bin:/bin` via `os.execv` with no `/bin/sh`.
+- **Paths & shell parsing:** File tools must pass `workspace_parts()`. `shell` rejects newlines/NULs and unquoted shell operators (`` |&;<>()` ``), tokenizes with `shlex.split`, checks `argv[0]` against `tools.shell.allowed_commands`, and executes the binary directly from `/usr/local/bin:/usr/bin:/bin` with no shell interpreter.
 - **Approval:** Checked per validated request. If stdin or stderr is not a TTY, or the human declines/times out, the tool is not executed and the script continues.
 - **Budgets:** `max_tool_calls` counts every tool call including blocked, denied, and failed calls; trailing text turns still complete at exact budget while any further tool call stops with `budget_exceeded`. `max_seconds` runs from CLI start across parsing, container startup, approval, and execution. On deadline expiry, the host kills `docker exec` immediately (`SIGKILL`) and calls `docker rm --force` (avoiding `docker stop`'s 10-second `SIGTERM` grace period). A timed container keeper (`/bin/sleep`) also bounds lifetime if the host process is killed.
 

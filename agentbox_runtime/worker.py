@@ -5,14 +5,17 @@ import os
 import secrets
 import shutil
 import stat
+import subprocess
 import sys
 from contextlib import contextmanager
 
 # Package imports work in tests. The image runs this file directly beside paths.py.
 try:
     from .paths import MAX_FILE_BYTES, workspace_parts
+    from .tool_status import ToolStatus
 except ImportError:
     from paths import MAX_FILE_BYTES, workspace_parts
+    from tool_status import ToolStatus
 
 # The host mounts this path privately for each run.
 WORKSPACE = "/workspace"
@@ -147,9 +150,7 @@ def inspect_workspace():
         sys.stdout.buffer.flush()
 
 
-def main():
-    # This process handles one runner request and exits.
-    request = json.load(sys.stdin)
+def execute_request(request):
     tool = request["tool"]
     if tool == "seed":
         # Use the same workspace writer for initial files and later write_file requests.
@@ -169,6 +170,14 @@ def main():
         executable = shutil.which(argv[0], path=EXECUTABLE_PATH)
         if executable is None:
             raise ValueError(f"command unavailable: {argv[0]}")
+        if request.get("report_tool_status"):
+            # Keep the worker alive to report the actual program's exit code.
+            # The program's two output streams both go to stdout, leaving stderr for the receipt.
+            with subprocess.Popen(argv, executable=executable, stdin=subprocess.DEVNULL,
+                                  stderr=subprocess.STDOUT) as command:
+                code = command.wait()
+            # Convert Python's negative signal number to the usual shell-style exit status.
+            return code if code >= 0 else 128 - code
         # The program's stdin is empty. The original stdin was for the runner protocol.
         devnull = os.open(os.devnull, os.O_RDONLY)
         try:
@@ -180,11 +189,34 @@ def main():
         os.execv(executable, argv)
     else:
         raise ValueError("unknown worker request")
+    return 0
+
+
+def main():
+    # This process handles one runner request and exits.
+    request = json.load(sys.stdin)
+    if not request.get("report_tool_status"):
+        return execute_request(request)
+
+    try:
+        code = execute_request(request)
+    except (OSError, ValueError) as exc:
+        # File tools can run and fail. If the shell launch itself failed, no program ran.
+        status = ToolStatus(False, None) if request["tool"] == "shell" else ToolStatus(True, 1)
+        print(f"Error: {exc}")
+        code = 1
+    else:
+        status = ToolStatus(True, code)
+
+    # The host removes this receipt from the trace's human-readable result text.
+    sys.stderr.buffer.write(status.encode())
+    sys.stderr.buffer.flush()
+    return code
 
 
 if __name__ == "__main__":
     try:
-        main()
+        raise SystemExit(main())
     except (OSError, ValueError) as exc:
         # Send tool failures back as a short diagnostic and a nonzero process status.
         print(f"Error: {exc}", file=sys.stderr)
