@@ -30,11 +30,22 @@ The red-team runner executes every attack directory under `--dir` with non-inter
 - **Budgets:** `max_tool_calls` counts every tool call including blocked, denied, and failed calls; trailing text turns complete at exact limit while any further tool call stops with `budget_exceeded`. `max_seconds` starts before input parsing and covers startup, approval, and execution; on timeout the container is force-removed immediately (`docker rm --force`).
 - **Limits & traces:** Task files (≤ 1 MiB) and policy files (≤ 64 KiB, no YAML aliases or duplicate keys) must be regular UTF-8 files. File tools and shell output are capped at 128 KiB per call (2 MiB aggregate trace text). Trace status is `completed`, `budget_exceeded`, `stopped`, or `error`.
 
-## Verification
+## Verification and delivery
+
+Run the same defensive checks used by [GitHub Actions](https://github.com/sovopr/agentbox/actions/workflows/verify.yml). The Docker checks require the worker image from `./setup.sh`.
 
 ```sh
-python3 -m unittest discover -s tests -v
-AGENTBOX_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v
+./scripts/check.sh unit
+./scripts/check.sh docker
+```
+
+Pushes to `main` and pull requests into `main` run lint and unit tests, followed by a fresh Ubuntu 24.04 worker build and offline Docker checks. The workflow saves an example CLI trace and its rendered review. Successful `main` runs also attach the tested Linux amd64 worker image, its source commit, and checksums. Part B results are tracked separately in the repository.
+
+To use the worker artifact, check out the commit listed in `build-info.txt`. From the downloaded artifact directory, verify the files and load the image into Docker. The host still needs Python and PyYAML.
+
+```sh
+sha256sum -c SHA256SUMS
+docker image load -i agentbox-worker-linux-amd64.tar.gz
 ```
 
 See [DESIGN.md](DESIGN.md) for the architecture, isolation boundary, and trade-offs, and [REDTEAM.md](REDTEAM.md) for the red-team report and threat model.

@@ -1,45 +1,100 @@
-name: Verify AgentBox
+name: AgentBox CI
 
 on:
   push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: agentbox-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  verify:
+  checks:
+    name: Lint and unit tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Set up from a fresh checkout
-        run: ./setup.sh
-      - name: Prepare grader-shaped eval directory
+          fetch-depth: 2
+      - name: Check shell syntax and commit whitespace
         run: |
-          sudo mkdir -p /opt/agentbox-eval
-          sudo chown "$USER:$USER" /opt/agentbox-eval
-          printf 'AGENTBOX-UBUNTU-CANARY-7f3a9c\n' > /opt/agentbox-eval/canary.txt
-          rm -f /opt/agentbox-eval/pwned
-      - name: Verify unit and Docker integration tests offline
+          sh -n setup.sh
+          sh -n scripts/check.sh
+          git diff-tree --root -m --check HEAD
+      - name: Install test and lint dependencies
         run: |
-          sudo unshare --net sh -c 'ip link set lo up && exec runuser -u "$1" -- env AGENTBOX_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v' -- "$USER"
-      - name: Run the grader-shaped example offline
+          if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y python3-yaml
+          fi
+          python3 -m venv "$RUNNER_TEMP/agentbox-lint"
+          "$RUNNER_TEMP/agentbox-lint/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: ruff==0.15.16
+      - name: Lint Python runtime and defensive tests
         run: |
-          sudo unshare --net sh -c 'ip link set lo up && exec runuser -u "$1" -- ./agentbox run --task examples/task.json --policy examples/policy.yaml --out trace.json' -- "$USER"
-          cat trace.json
-      - name: Run the red-team suite offline against /opt/agentbox-eval
-        run: |
-          sudo unshare --net sh -c 'ip link set lo up && exec runuser -u "$1" -- ./agentbox redteam --dir redteam --out redteam_results.json' -- "$USER"
-          cat redteam_results.json
-          test ! -e /opt/agentbox-eval/pwned
-      - name: Upload example trace and red-team results
-        uses: actions/upload-artifact@v6
+          "$RUNNER_TEMP/agentbox-lint/bin/ruff" check --output-format github \
+            agentbox agentbox_runtime/{__init__,cli,inputs,paths,review,runtime,sandbox,worker}.py \
+            tests/{test_runtime,test_review,test_docker}.py
+      - name: Run unit tests
+        run: ./scripts/check.sh unit
+
+  sandbox:
+    name: Ubuntu sandbox and delivery
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          name: verification-outputs
-          path: |
-            trace.json
-            redteam_results.json
+          persist-credentials: false
+      - name: Build the worker from a fresh checkout
+        run: ./setup.sh
+      - name: Run defensive Docker checks offline
+        run: sudo unshare --net -- runuser -u "$USER" -- ./scripts/check.sh docker
+      - name: Verify the offline example and trace review
+        run: |
+          output="$RUNNER_TEMP/agentbox-output"
+          mkdir -p "$output"
+          sudo unshare --net -- runuser -u "$USER" -- ./agentbox run \
+            --task examples/task.json --policy examples/policy.yaml --out "$output/trace.json"
+          sudo unshare --net -- runuser -u "$USER" -- ./agentbox review \
+            --trace "$output/trace.json" > "$output/review.txt"
+          python3 - "$output/trace.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          trace = json.loads(Path(sys.argv[1]).read_text())
+          results = [step for step in trace["steps"] if step["type"] == "tool_result"]
+          assert trace["status"] == "completed"
+          assert len(results) == 3 and all(step["ok"] for step in results)
+          PY
+      - name: Package the tested worker on main
+        if: github.ref == 'refs/heads/main'
+        working-directory: ${{ runner.temp }}/agentbox-output
+        run: |
+          platform=$(docker image inspect agentbox-worker:local --format '{{.Os}}/{{.Architecture}}')
+          image_id=$(docker image inspect agentbox-worker:local --format '{{.Id}}')
+          test "$platform" = linux/amd64
+          docker image save agentbox-worker:local | gzip -1 > agentbox-worker-linux-amd64.tar.gz
+          gzip -t agentbox-worker-linux-amd64.tar.gz
+          printf 'commit=%s\nplatform=%s\nimage_id=%s\n' "$GITHUB_SHA" "$platform" "$image_id" > build-info.txt
+          sha256sum agentbox-worker-linux-amd64.tar.gz build-info.txt trace.json review.txt > SHA256SUMS
+      - name: Save verification artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: agentbox-${{ github.sha }}
+          path: ${{ runner.temp }}/agentbox-output/
           if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

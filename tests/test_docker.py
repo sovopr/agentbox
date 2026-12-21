@@ -181,7 +181,7 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(trace["steps"][2]["outcome"], "approved")
         self.assertEqual(trace["steps"][-1]["result"], "1\n2\n")
 
-    def test_three_overlapping_cli_runs_keep_separate_files(self):
+    def start_overlapping_runs(self):
         # Record existing containers so this test can identify the ones it starts.
         baseline = self.docker_names()
         runs = []
@@ -206,14 +206,31 @@ class DockerTests(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertTrue(observed_three, "did not observe three concurrent sandboxes")
+        return baseline, runs
 
+    def assert_run_completed_with_own_file(self, index, process, out):
+        # Every script reads the same relative filename and must see its own seeded value.
+        self.assertEqual(process.wait(timeout=15), 0)
+        trace = json.loads(out.read_text())
+        self.assertEqual(trace["status"], "completed")
+        self.assertEqual(trace["steps"][-1]["result"], f"private-{index}")
+
+    def test_three_overlapping_cli_runs_keep_separate_files(self):
+        baseline, runs = self.start_overlapping_runs()
         for index, (process, out) in enumerate(runs):
-            # Every script reads the same relative filename and must see its own seeded value.
-            self.assertEqual(process.wait(timeout=15), 0)
-            trace = json.loads(out.read_text())
-            self.assertEqual(trace["status"], "completed")
-            self.assertEqual(trace["steps"][-1]["result"], f"private-{index}")
+            self.assert_run_completed_with_own_file(index, process, out)
         # After the CLIs exit, the engine should be back to the initial set of containers.
+        self.assertEqual(self.docker_names(), baseline)
+
+    def test_stopping_one_run_leaves_its_neighbors_running(self):
+        baseline, runs = self.start_overlapping_runs()
+        interrupted, out = runs[0]
+        # Signal only the first CLI. Its shutdown must leave the other workspaces intact.
+        interrupted.terminate()
+        self.assertEqual(interrupted.wait(timeout=10), 0)
+        self.assertEqual(json.loads(out.read_text())["status"], "stopped")
+        for index, (process, out) in enumerate(runs[1:], start=1):
+            self.assert_run_completed_with_own_file(index, process, out)
         self.assertEqual(self.docker_names(), baseline)
 
     def test_time_limit_removes_sandbox(self):
