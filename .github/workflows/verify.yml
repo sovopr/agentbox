@@ -45,7 +45,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/agentbox-lint/bin/ruff" check --output-format github \
             agentbox agentbox_runtime/{__init__,cli,inputs,paths,review,runtime,sandbox,worker}.py \
-            tests/{test_runtime,test_review,test_docker}.py
+            examples/three_agents.py tests/{test_runtime,test_review,test_docker}.py
       - name: Run unit tests
         run: ./scripts/check.sh unit
 

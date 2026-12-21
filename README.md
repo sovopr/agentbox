@@ -57,3 +57,16 @@ See [DESIGN.md](DESIGN.md) for the architecture, isolation boundary, and trade-o
 ```
 
 Auditing a policy decision should only require the saved trace. The review command puts model turns, tool arguments, policy decisions, approval outcomes, and results in order. It reads regular trace files up to 32 MiB and works without Docker or network access. It escapes control characters for the terminal and marks shortened previews so the reviewer can consult the original JSON for full values.
+
+
+## Live demo · Stop one of three agents
+
+After `./setup.sh`, run one command from the repository root.
+
+```sh
+./examples/three_agents.py
+```
+
+The demo starts three real CLI runs with different contents under the same `same-name.txt` path. It observes their containers running at the same time, stops only the first CLI, and matches all three container names against the names recorded in their traces. The other two must finish with their own file contents. Docker must report that all three demo containers were removed.
+
+The command prints the outcome table and opens the second agent’s saved trace in the Part C viewer. The three JSON traces remain in the printed directory for later review. Use `--out-dir` with a new directory to choose where to store them.

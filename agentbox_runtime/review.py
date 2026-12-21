@@ -36,6 +36,8 @@ def review_trace(path: Path) -> str:
 
     step_label = "step" if len(steps) == 1 else "steps"
     timeline = [f"Run {status} ({len(steps)} {step_label})"]
+    if "sandbox_name" in trace:
+        timeline.append(f"Sandbox: {preview(trace['sandbox_name'])}")
     if "reason" in trace:
         timeline.append(f"Reason: {preview(trace['reason'])}")
 

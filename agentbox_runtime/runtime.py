@@ -248,10 +248,14 @@ def run(task, policy, started, *, sandbox=None, approve=terminal_approval, befor
             status, reason = "error", "sandbox cleanup could not be confirmed"
 
     # Elapsed time includes cleanup. Derive it from the same clock used for the deadline.
-    return {
+    trace = {
         "status": status,
         "reason": reason,
         "steps": recorder.steps,
         "tool_calls": recorder.calls,
         "elapsed_seconds": round(time.monotonic() - started, 3),
     }
+    # Keep the container name for correlation with Docker after the workspace is removed.
+    if isinstance(sandbox, DockerSandbox) and sandbox.started:
+        trace["sandbox_name"] = sandbox.name
+    return trace

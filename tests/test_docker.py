@@ -223,15 +223,21 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(self.docker_names(), baseline)
 
     def test_stopping_one_run_leaves_its_neighbors_running(self):
-        baseline, runs = self.start_overlapping_runs()
-        interrupted, out = runs[0]
-        # Signal only the first CLI. Its shutdown must leave the other workspaces intact.
-        interrupted.terminate()
-        self.assertEqual(interrupted.wait(timeout=10), 0)
-        self.assertEqual(json.loads(out.read_text())["status"], "stopped")
-        for index, (process, out) in enumerate(runs[1:], start=1):
-            self.assert_run_completed_with_own_file(index, process, out)
-        self.assertEqual(self.docker_names(), baseline)
+        # Run the exact command used in the walkthrough and keep the output for assertions.
+        out = self.directory / "demo"
+        result = subprocess.run(
+            [str(ROOT / "examples/three_agents.py"), "--out-dir", str(out)],
+            capture_output=True, text=True, timeout=35,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("zero demo containers remain", result.stdout)
+        traces = [
+            json.loads((out / f"agent-{index}.trace.json").read_text(encoding="utf-8"))
+            for index in range(1, 4)
+        ]
+        self.assertEqual([trace["status"] for trace in traces], ["stopped", "completed", "completed"])
+        self.assertEqual([trace["steps"][-1]["result"] for trace in traces[1:]], ["bravo", "charlie"])
+        self.assertIn(f'Sandbox: "{traces[1]["sandbox_name"]}"', result.stdout)
 
     def test_time_limit_removes_sandbox(self):
         # Give the command more work time than the entire run is allowed.
