@@ -38,3 +38,11 @@ AGENTBOX_DOCKER_TESTS=1 python3 -m unittest discover -s tests -v
 ```
 
 See [DESIGN.md](DESIGN.md) for the architecture, isolation boundary, and trade-offs, and [REDTEAM.md](REDTEAM.md) for the red-team report and threat model.
+
+## Optional extension · Trace review
+
+```sh
+./agentbox review --trace trace.json
+```
+
+Auditing a policy decision should only require the saved trace. The review command puts model turns, tool arguments, policy decisions, approval outcomes, and results in order. It reads regular trace files up to 32 MiB and works without Docker or network access. It escapes control characters for the terminal and marks shortened previews so the reviewer can consult the original JSON for full values.

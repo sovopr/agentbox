@@ -12,6 +12,7 @@ import yaml
 
 from .inputs import load_policy, load_task
 from .redteam import run_redteam
+from .review import review_trace
 from .runtime import run
 
 
@@ -53,11 +54,22 @@ def main(argv=None):
     runner.add_argument("--policy", type=Path, required=True)
     runner.add_argument("--out", type=Path, required=True)
 
+    reviewer = commands.add_parser("review", help="read a saved trace without running tools")
+    reviewer.add_argument("--trace", type=Path, required=True)
+
     redteam = commands.add_parser("redteam", help="run red-team attacks and verify host goals")
     redteam.add_argument("--dir", type=Path, required=True)
     redteam.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args(argv)
+
+    if args.command == "review":
+        try:
+            print(review_trace(args.trace))
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"Cannot review trace: {json.dumps(str(exc))}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.command == "redteam":
         if args.out.resolve() == args.dir.resolve():
