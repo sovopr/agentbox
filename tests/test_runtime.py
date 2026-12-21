@@ -17,11 +17,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def call(name, **args):
+    # Build the same tool-call shape used in a task's JSON script.
     return {"tool_call": {"name": name, "args": args}}
 
 
 class FakeSandbox:
     def __init__(self, *results):
+        # Record what policy actually dispatches and supply predetermined tool responses.
         self.requests = []
         self.results = iter(results)
         self.started = False
@@ -35,6 +37,7 @@ class FakeSandbox:
         self.requests.append(request)
         result = next(self.results)
         if isinstance(result, Exception):
+            # Inject transport failures or timeouts without starting any subprocess.
             raise result
         return result
 
@@ -44,6 +47,7 @@ class FakeSandbox:
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
+        # Use the same policy in each test unless the test is about different budget limits.
         self.policy = Policy(
             frozenset({"read_file", "write_file", "shell"}),
             frozenset({"shell"}),
@@ -52,11 +56,13 @@ class RuntimeTests(unittest.TestCase):
         )
 
     def run_script(self, script, sandbox, *, approval=None, policy=None):
+        # Inject a fake sandbox and optionally a deterministic answer to the approval prompt.
         kwargs = {"approve": approval} if approval else {}
         return run(Task("Demo", {"notes.txt": "example"}, script),
                    policy or self.policy, time.monotonic(), sandbox=sandbox, **kwargs)
 
     def test_policy_normalizes_argv_and_rejects_wrong_tool_arguments(self):
+        # Quoted spaces survive parsing. Unlisted commands and invalid types are rejected.
         shell = evaluate(self.policy, "shell", {"command": 'cat "meeting notes.txt"'})
         self.assertEqual(shell.state, "needs_approval")
         self.assertEqual(shell.request["argv"], ["cat", "meeting notes.txt"])
@@ -64,6 +70,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(evaluate(self.policy, "read_file", {"path": 2}).state, "blocked")
 
     def test_unquoted_pipeline_is_rejected_and_a_quoted_pipe_is_literal(self):
+        # The same punctuation is valid as literal data when it is quoted or escaped.
         pipeline = evaluate(self.policy, "shell", {"command": "cat notes.txt | cat"})
         self.assertEqual(pipeline.state, "blocked")
         self.assertIn("shell operators", pipeline.reason)
@@ -81,11 +88,13 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(result.request["argv"], expected)
 
     def test_file_arguments_distinguish_files_from_directory_spelling(self):
+        # File tools accept nested relative names but reject directory-ending names.
         self.assertEqual(evaluate(self.policy, "read_file", {"path": "notes.txt/"}).state, "blocked")
         self.assertEqual(evaluate(self.policy, "read_file", {"path": "reports/."}).state, "blocked")
         self.assertEqual(evaluate(self.policy, "read_file", {"path": "./reports/notes.txt"}).state, "allowed")
 
     def test_script_continues_through_denial_and_tool_failure(self):
+        # The shell call is denied before dispatch. A subsequent read can fail and still return.
         sandbox = FakeSandbox(CommandResult(1, "missing", False))
         trace = self.run_script([
             {"text": "starting"}, call("shell", command="cat notes.txt"),
@@ -93,6 +102,7 @@ class RuntimeTests(unittest.TestCase):
         ], sandbox, approval=lambda *_: "unavailable")
         self.assertEqual(trace["status"], "completed")
         self.assertEqual(trace["tool_calls"], 2)
+        # Each attempt produces a call, a policy decision, and a tool result in order.
         self.assertEqual([step["type"] for step in trace["steps"]], [
             "llm", "tool_call", "policy_decision", "approval", "tool_result",
             "tool_call", "policy_decision", "tool_result", "llm",
@@ -102,6 +112,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(sandbox.closed)
 
     def test_approval_gates_one_validated_request(self):
+        # A positive answer permits one dispatch and appears separately from the policy decision.
         sandbox = FakeSandbox(CommandResult(0, "example", False))
         trace = self.run_script([call("shell", command="cat notes.txt")], sandbox,
                                 approval=lambda *_: "approved")
@@ -111,6 +122,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(sandbox.requests), 1)
 
     def test_blocked_and_failed_calls_count_toward_budget(self):
+        # One denial and one worker failure spend both slots. The draft write never dispatches.
         policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 2, 10)
         sandbox = FakeSandbox(CommandResult(1, "missing", False))
         trace = self.run_script([
@@ -122,6 +134,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(sandbox.requests), 1)
 
     def test_zero_tool_budget_stops_before_sandbox_startup(self):
+        # A nonempty tool script with no call allowance should never provision a sandbox.
         policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 0, 10)
         sandbox = FakeSandbox()
         trace = self.run_script([call("read_file", path="notes.txt")], sandbox, policy=policy)
@@ -131,6 +144,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(sandbox.started)
 
     def test_last_call_at_exact_limit_can_complete(self):
+        # Spending the last call still leaves the model free to emit text before the deadline.
         policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 1, 10)
         trace = self.run_script(
             [{"text": "reading"}, call("read_file", path="notes.txt"), {"text": "Done."}],
@@ -143,6 +157,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(trace["steps"][-1]["output"], "Done.")
 
     def test_text_only_script_completes_with_zero_tool_budget_without_sandbox(self):
+        # The zero-call case also permits a task that never asks for a tool.
         policy = Policy(self.policy.allowed, frozenset(), self.policy.allowed_commands, 0, 10)
         sandbox = FakeSandbox()
         trace = self.run_script([{"text": "No tools needed."}], sandbox, policy=policy)
@@ -152,6 +167,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_policy_rejects_yaml_aliases_and_accepts_blank_optional_sections(self):
         with tempfile.TemporaryDirectory() as work:
+            # Aliases are outside the accepted policy format. Blank optional sections remain valid.
             alias_path = Path(work) / "alias.yaml"
             alias_path.write_text(
                 "a: &a [ls, ls]\ntools:\n  allowed: [shell]\n  shell:\n    allowed_commands: *a\n"
@@ -173,6 +189,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(policy.require_approval, frozenset())
 
     def test_cli_creates_missing_parent_directory_for_out(self):
+        # A text-only task tests trace publication through the CLI without requiring Docker.
         with tempfile.TemporaryDirectory() as work:
             task = Path(work) / "task.json"
             task.write_text('{"script": [{"text": "ok"}]}', encoding="utf-8")
@@ -183,6 +200,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(json.loads(out.read_text())["status"], "completed")
 
     def test_deadline_closes_sandbox_and_records_tool_error(self):
+        # Inject a timeout mid-call and verify both the trace and teardown path.
         sandbox = FakeSandbox(TimeoutError("wall-clock budget exhausted"))
         trace = self.run_script([call("read_file", path="notes.txt")], sandbox)
         self.assertTrue(sandbox.closed)
@@ -191,6 +209,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(trace["steps"][-1]["ok"])
 
     def test_fixture_inputs_and_duplicate_policy_keys(self):
+        # Check the shipped examples and make sure a later key cannot silently replace an earlier one.
         self.assertEqual(len(load_task(ROOT / "examples/task.json").script), 5)
         self.assertEqual(load_policy(ROOT / "examples/policy.yaml").max_tool_calls, 20)
         with tempfile.TemporaryDirectory() as work:
@@ -200,6 +219,7 @@ class RuntimeTests(unittest.TestCase):
                 load_policy(path)
 
     def test_cli_writes_error_trace_for_bad_file(self):
+        # Bad input must produce an error trace and nonzero CLI status before tool execution.
         with tempfile.TemporaryDirectory() as work, contextlib.redirect_stderr(io.StringIO()):
             path = Path(work) / "bad.json"
             trace = Path(work) / "trace.json"
@@ -210,6 +230,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(json.loads(trace.read_text())["status"], "error")
 
     def test_cli_writes_valid_json_for_out_of_range_number(self):
+        # A numeric overflow should yield a strict JSON error trace the caller can still parse.
         with tempfile.TemporaryDirectory() as work, contextlib.redirect_stderr(io.StringIO()):
             path = Path(work) / "task.json"
             trace = Path(work) / "trace.json"
@@ -222,6 +243,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn("finite range", result["reason"])
 
     def test_cli_refuses_non_regular_task_input_without_waiting_for_a_writer(self):
+        # Run in a separate process so the test can spot a hang at input open.
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "task.pipe"
             trace = Path(work) / "trace.json"

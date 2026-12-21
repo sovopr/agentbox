@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
+# This launcher keeps the executable small. The Python package owns the CLI.
 import signal
 
 from agentbox_runtime.cli import main
 
 
 def stop(_signal, _frame):
+    # Use the same interruption path for SIGTERM and Ctrl-C so the runner can clean up.
     raise KeyboardInterrupt
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
+    # Turn the CLI's returned integer into the process exit code.
     raise SystemExit(main())

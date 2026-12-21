@@ -1,8 +1,13 @@
 tools:
+  # Only these tool names can reach argument validation.
   allowed: [read_file, write_file, shell]
   shell:
+    # The shell tool checks the first executable name after parsing the arguments.
     allowed_commands: [ls, cat, grep, python3]
+  # This example runs without prompts. Add a tool here to require terminal approval.
   require_approval: []
 budget:
+  # Attempts consume a call even if policy denies them or the tool fails.
   max_tool_calls: 20
+  # Measure from CLI start, including setup of this run's container and approval waits.
   max_seconds: 120

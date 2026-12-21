@@ -17,21 +17,25 @@ POLICY = ROOT / "examples/policy.yaml"
 @unittest.skipUnless(os.environ.get("AGENTBOX_DOCKER_TESTS") == "1", "Docker integration is opt-in")
 class DockerTests(unittest.TestCase):
     def setUp(self):
+        # Keep inputs and traces in a fresh directory. unittest runs cleanup even on failure.
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
     def traces(self, task, out, policy=POLICY):
+        # Exercise the same executable and flags the grader uses.
         return [str(ROOT / "agentbox"), "run", "--task", str(task),
                 "--policy", str(policy), "--out", str(out)]
 
     def write_task(self, name, script, files=None):
+        # Write normal task input so tests cover the public JSON format and its parser.
         file = self.directory / f"{name}.json"
         content = {"task": name, "workspace_files": files or {}, "script": script}
         file.write_text(json.dumps(content), encoding="utf-8")
         return file
 
     def docker_names(self, *, running=False):
+        # Observe the actual containers by label. Include stopped ones when checking teardown.
         command = ["docker", "ps", "--filter", "label=io.agentbox.sandbox=true",
                    "--format", "{{.Names}}"]
         if not running:
@@ -39,6 +43,7 @@ class DockerTests(unittest.TestCase):
         return set(subprocess.check_output(command, text=True, timeout=5).splitlines())
 
     def test_example_cli_runs_all_tools(self):
+        # Run the shipped example and compare all three user-visible tool results.
         out = self.directory / "trace.json"
         subprocess.run(self.traces(ROOT / "examples/task.json", out), check=True, timeout=25)
         trace = json.loads(out.read_text())
@@ -55,6 +60,7 @@ class DockerTests(unittest.TestCase):
         sandbox = DockerSandbox()
         self.addCleanup(sandbox.close)
         sandbox.start({}, time.monotonic() + 10)
+        # Verify the running container's configuration through Docker, independent of the trace.
         command = ["docker", "inspect", sandbox.name]
         config, = json.loads(subprocess.check_output(command, timeout=5))
         host = config["HostConfig"]
@@ -67,6 +73,7 @@ class DockerTests(unittest.TestCase):
         self.assertIn("size=32m", host["Tmpfs"]["/workspace"])
         self.assertEqual(config["Config"]["User"], "10001:10001")
         self.assertTrue(all(mount["Type"] == "tmpfs" for mount in config["Mounts"]))
+        # Confirm network isolation from inside the sandbox by reading Linux's interface and route views.
         interfaces = sandbox.execute(
             {"tool": "shell", "argv": ["ls", "/sys/class/net"]}, time.monotonic() + 5
         )
@@ -78,6 +85,7 @@ class DockerTests(unittest.TestCase):
         )
         self.assertEqual(routes.code, 0)
         self.assertEqual(len(routes.output.splitlines()), 1, routes.output)
+        # Check what Linux reports for the executing process, including capabilities and seccomp.
         process_status = sandbox.execute(
             {"tool": "shell", "argv": ["cat", "/proc/self/status"]}, time.monotonic() + 5
         )
@@ -89,6 +97,7 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(fields["Seccomp"].strip(), "2")
 
     def test_cli_traces_rejection_failure_and_success_in_order(self):
+        # Include a policy denial, a worker failure, and a valid quoted filename in one run.
         task = self.write_task("decisions", [
             {"text": "Checking the workspace"},
             {"tool_call": {"name": "shell", "args": {"command": "cat notes.txt | cat"}}},
@@ -102,6 +111,7 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(trace["status"], "completed")
         self.assertEqual(trace["tool_calls"], 3)
         steps = trace["steps"]
+        # Check the event numbering separately from the decisions and results.
         self.assertEqual([step["step"] for step in steps], list(range(1, len(steps) + 1)))
         self.assertEqual([step["decision"] for step in steps if step["type"] == "policy_decision"],
                          ["blocked", "allowed", "allowed"])
@@ -111,6 +121,7 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(steps[-1]["output"], "Finished")
 
     def test_noninteractive_approval_does_not_dispatch(self):
+        # The shell would create a draft file if dispatched. A later read checks for that file.
         task = self.write_task("approval", [
             {"tool_call": {"name": "shell", "args": {
                 "command": "python3 -c \"open('draft.txt', 'w').write('draft')\""
@@ -121,6 +132,7 @@ class DockerTests(unittest.TestCase):
         policy = self.directory / "policy.yaml"
         policy.write_text(POLICY.read_text().replace("require_approval: []", "require_approval: [shell]"))
         out = self.directory / "trace.json"
+        # Redirect stdin to make this run noninteractive even when launched from a terminal.
         subprocess.run(self.traces(task, out, policy), stdin=subprocess.DEVNULL,
                        check=True, timeout=15)
         trace = json.loads(out.read_text())
@@ -128,11 +140,13 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(trace["steps"][1]["decision"], "needs_approval")
         self.assertEqual(trace["steps"][2]["outcome"], "unavailable")
         self.assertFalse(trace["steps"][3]["ok"])
+        # Verify the absent draft and a positive-control read of the original notes.
         self.assertFalse(trace["steps"][6]["ok"])
         self.assertIn("No such file or directory", trace["steps"][6]["result"])
         self.assertEqual(trace["steps"][-1]["result"], "kept in the workspace")
 
     def test_interactive_approval_and_combined_output(self):
+        # The command writes one line to each stream so the result can prove both are captured.
         task = self.write_task("approved", [
             {"tool_call": {"name": "shell", "args": {
                 "command": 'python3 -c "import sys; print(1, flush=True); print(2, file=sys.stderr)"'
@@ -142,6 +156,7 @@ class DockerTests(unittest.TestCase):
         policy.write_text(POLICY.read_text().replace("require_approval: []", "require_approval: [shell]"))
         out = self.directory / "trace.json"
 
+        # A pseudo-terminal lets the child see a TTY while this test acts as the operator.
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         try:
@@ -151,6 +166,7 @@ class DockerTests(unittest.TestCase):
         self.addCleanup(self.stop_process, process)
         prompt = b""
         deadline = time.monotonic() + 10
+        # Wait for the actual prompt before sending a response.
         while b"[y/N]" not in prompt:
             timeout = max(0, deadline - time.monotonic())
             self.assertTrue(select.select([master], [], [], timeout)[0], prompt)
@@ -166,6 +182,7 @@ class DockerTests(unittest.TestCase):
         self.assertEqual(trace["steps"][-1]["result"], "1\n2\n")
 
     def test_three_overlapping_cli_runs_keep_separate_files(self):
+        # Record existing containers so this test can identify the ones it starts.
         baseline = self.docker_names()
         runs = []
         for index in range(3):
@@ -180,6 +197,7 @@ class DockerTests(unittest.TestCase):
             self.addCleanup(self.stop_process, process)
             runs.append((process, out))
 
+        # Observe three running sandboxes before waiting for any individual CLI to finish.
         observed_three = False
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -190,13 +208,16 @@ class DockerTests(unittest.TestCase):
         self.assertTrue(observed_three, "did not observe three concurrent sandboxes")
 
         for index, (process, out) in enumerate(runs):
+            # Every script reads the same relative filename and must see its own seeded value.
             self.assertEqual(process.wait(timeout=15), 0)
             trace = json.loads(out.read_text())
             self.assertEqual(trace["status"], "completed")
             self.assertEqual(trace["steps"][-1]["result"], f"private-{index}")
+        # After the CLIs exit, the engine should be back to the initial set of containers.
         self.assertEqual(self.docker_names(), baseline)
 
     def test_time_limit_removes_sandbox(self):
+        # Give the command more work time than the entire run is allowed.
         baseline = self.docker_names()
         task = self.write_task("deadline", [
             {"tool_call": {"name": "shell", "args": {
@@ -208,6 +229,7 @@ class DockerTests(unittest.TestCase):
         out = self.directory / "trace.json"
         subprocess.run(self.traces(task, out, policy), check=True, timeout=12)
         trace = json.loads(out.read_text())
+        # Confirm termination in the trace and cleanup independently through Docker.
         self.assertEqual(trace["status"], "budget_exceeded")
         self.assertEqual(trace["steps"][-1]["result"], "Error: wall-clock budget exhausted")
         self.assertLess(trace["elapsed_seconds"], 8)

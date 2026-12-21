@@ -1,3 +1,4 @@
+# Limit the build context to the Dockerfile and the two files the worker needs.
 *
 !Dockerfile
 !agentbox_runtime/

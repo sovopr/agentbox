@@ -8,13 +8,17 @@ import stat
 import sys
 from contextlib import contextmanager
 
+# Package imports work in tests. The image runs this file directly beside paths.py.
 try:
     from .paths import MAX_FILE_BYTES, workspace_parts
 except ImportError:
     from paths import MAX_FILE_BYTES, workspace_parts
 
+# The host mounts this path privately for each run.
 WORKSPACE = "/workspace"
+# Open directory components only and refuse to follow symlinks while walking them.
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# Resolve policy-approved executable names from image-owned paths, never the workspace.
 EXECUTABLE_PATH = "/usr/local/bin:/usr/bin:/bin"
 INSPECT_TOTAL_BYTES = 32 * 1024 * 1024
 INSPECT_MAX_DEPTH = 64
@@ -22,61 +26,77 @@ INSPECT_MAX_DEPTH = 64
 
 @contextmanager
 def parent_directory(path, *, create=False):
+    # The final component is the filename. The earlier components identify its directory.
     *parents, leaf = workspace_parts(path)
     descriptor = os.open(WORKSPACE, DIRECTORY_FLAGS)
     try:
         for part in parents:
             if create:
                 try:
+                    # Create missing directories one component at a time with private permissions.
                     os.mkdir(part, mode=0o700, dir_fd=descriptor)
                 except FileExistsError:
+                    # The next open verifies that an existing entry is a real directory.
                     pass
+            # Resolve this component relative to the directory that is already open.
             child = os.open(part, DIRECTORY_FLAGS, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = child
+        # The caller receives an open handle to the parent and the separate filename.
         yield descriptor, leaf
     finally:
+        # Close the last handle regardless of a traversal or file-operation error.
         os.close(descriptor)
 
 
 def read_file(path):
     with parent_directory(path) as (parent, leaf):
+        # Open without following links or blocking before we can check the file type.
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         descriptor = os.open(leaf, flags, dir_fd=parent)
         with os.fdopen(descriptor, "rb") as source:
+            # Check the descriptor used for the read. A path could change after a lookup by name.
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise ValueError("path does not name a regular file")
+            # Read at most the byte limit plus one byte to detect oversized input.
             content = source.read(MAX_FILE_BYTES + 1)
     if len(content) > MAX_FILE_BYTES:
         raise ValueError(f"file exceeds the {MAX_FILE_BYTES}-byte read limit")
+    # Validate UTF-8, then return the original bytes so the exact text and newlines survive.
     content.decode("utf-8")
     sys.stdout.buffer.write(content)
 
 
 def write_file(path, content):
+    # Count UTF-8 bytes before opening or creating a destination.
     data = content.encode("utf-8")
     if len(data) > MAX_FILE_BYTES:
         raise ValueError(f"content exceeds the {MAX_FILE_BYTES}-byte write limit")
     with parent_directory(path, create=True) as (parent, leaf):
         try:
+            # Inspect the existing directory entry itself, without following a link.
             existing = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
+            # Missing destinations are valid. The replacement below will create the name.
             pass
         else:
             if not stat.S_ISREG(existing.st_mode):
                 raise ValueError("destination is not a regular file")
 
+        # Use an exclusive private temporary file beside the destination.
         temporary = ".agentbox-" + secrets.token_hex(12)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         descriptor = os.open(temporary, flags, 0o600, dir_fd=parent)
         try:
             with os.fdopen(descriptor, "wb") as destination:
                 destination.write(data)
+            # Publish the complete text atomically. A failed write leaves the old file intact.
             os.replace(temporary, leaf, src_dir_fd=parent, dst_dir_fd=parent)
         finally:
             try:
                 os.unlink(temporary, dir_fd=parent)
             except FileNotFoundError:
+                # A successful replace already moved the temporary name to its final name.
                 pass
 
 
@@ -128,9 +148,11 @@ def inspect_workspace():
 
 
 def main():
+    # This process handles one runner request and exits.
     request = json.load(sys.stdin)
     tool = request["tool"]
     if tool == "seed":
+        # Use the same workspace writer for initial files and later write_file requests.
         for path, content in request["files"].items():
             write_file(path, content)
     elif tool == "inspect_workspace":
@@ -139,17 +161,21 @@ def main():
         read_file(request["args"]["path"])
     elif tool == "write_file":
         write_file(**request["args"])
+        # Keep tool output short. The requested text is already present in the call record.
         print("File written.")
     elif tool == "shell":
+        # Use the exact argument list checked by policy on the host.
         argv = request["argv"]
         executable = shutil.which(argv[0], path=EXECUTABLE_PATH)
         if executable is None:
             raise ValueError(f"command unavailable: {argv[0]}")
+        # The program's stdin is empty. The original stdin was for the runner protocol.
         devnull = os.open(os.devnull, os.O_RDONLY)
         try:
             os.dup2(devnull, 0)
         finally:
             os.close(devnull)
+        # Merge stderr into stdout, then replace this process with the approved executable.
         os.dup2(sys.stdout.fileno(), sys.stderr.fileno())
         os.execv(executable, argv)
     else:
@@ -160,5 +186,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError) as exc:
+        # Send tool failures back as a short diagnostic and a nonzero process status.
         print(f"Error: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
