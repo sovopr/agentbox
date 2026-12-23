@@ -25,10 +25,10 @@ The red-team runner executes every attack directory under `--dir` with non-inter
 
 ## Policies, budgets, and traces
 
-- **Deny by default:** Only tools in `tools.allowed` and executables in `tools.shell.allowed_commands` can run. `shell` rejects unquoted shell operators (`` |&;<>()` ``) and newlines, splits arguments with `shlex.split`, and launches the executable directly without a shell interpreter.
+- **Deny by default:** Only tools in `tools.allowed` and executables in `tools.shell.allowed_commands` can run. `shell` rejects line breaks, NUL bytes, and unquoted shell operators, including backticks. It splits arguments with `shlex.split` and launches the executable directly without a shell interpreter.
 - **Approvals:** Checked per call. Interactive approval requires TTY stdin and stderr; non-interactive or declined approvals do not execute the tool and the script continues.
 - **Budgets:** `max_tool_calls` counts every tool call including blocked, denied, and failed calls; trailing text turns complete at exact limit while any further tool call stops with `budget_exceeded`. `max_seconds` starts before input parsing and covers startup, approval, and execution; on timeout the container is force-removed immediately (`docker rm --force`).
-- **Limits & traces:** Task files (≤ 1 MiB) and policy files (≤ 64 KiB, no YAML aliases or duplicate keys) must be regular UTF-8 files. File tools and shell output are capped at 128 KiB per call (2 MiB aggregate trace text). Trace status is `completed`, `budget_exceeded`, `stopped`, or `error`.
+- **Limits & traces:** Task files (≤ 1 MiB) and policy files (≤ 64 KiB, no YAML aliases or duplicate keys) must be regular UTF-8 files. File reads, file writes, and captured shell output have a 128 KiB per-call limit. The trace stores up to 2 MiB of UTF-8 tool-result text per run, with event metadata recorded separately. Trace status is `completed`, `budget_exceeded`, `stopped`, or `error`.
 
 ## How to read a trace
 

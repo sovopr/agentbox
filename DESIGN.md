@@ -49,4 +49,4 @@ Every tool call is evaluated in host code before dispatch:
 1. **Stream durable trace events** (JSONL append + fsync per step, finalized into `trace.json`) so hard kills or daemon outages never lose forensic evidence.
 2. **Add a host admission controller and orphan container janitor** to cap concurrent sandboxes and clean up containers labeled `io.agentbox.sandbox=true` after host crashes.
 3. **Evaluate microVM/gVisor runtimes** (`runsc` or Firecracker) behind the existing `DockerSandbox` abstraction to reduce host kernel attack surface for multi-tenant workloads.
-4. **Plug in a real LLM adapter and interactive run replay/audit tooling** once the Day-3 requirement is integrated.
+4. **Add an adapter for live LLM calls and interactive controls for stepping through saved traces.**
